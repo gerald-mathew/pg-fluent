@@ -180,4 +180,9 @@ export interface ParsedRequest {
    * embedded relations, keyed by the first relation segment.
    */
   filterRelationships?: Map<string, ResolvedRelationship>
+  /**
+   * Full relationship chains for relation-prefixed filters (including nested
+   * paths such as `posts.comments`), keyed by the dotted relation path.
+   */
+  filterRelationshipChains?: Map<string, ResolvedRelationship[]>
 }

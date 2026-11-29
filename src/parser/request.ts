@@ -1,8 +1,8 @@
 import { pgrstError } from '../errors/index.js'
 import { ALLOW_UNFILTERED_HEADER, PRIMARY_HEADER, STREAM_HEADER, TIMEOUT_HEADER } from '../extensions/constants.js'
-import { parseFilters } from './filter.js'
+import { parseFilters, splitKeySegments } from './filter.js'
 import { parseOrder } from './order.js'
-import { parseSelect } from './select.js'
+import { parseSelect, splitTopLevel } from './select.js'
 import type { EmbeddedParam, FilterNode, ParsedRequest, SelectItem } from './types.js'
 
 export interface RawRequest {
@@ -92,7 +92,7 @@ function parseNumber(value: string | null, name: string): number | undefined {
 function parseColumns(value: string | null): string[] | undefined {
   if (value === null) return undefined
   const out: string[] = []
-  for (const raw of value.split(',')) {
+  for (const raw of splitTopLevel(value, ',')) {
     let col = raw.trim()
     if (col.startsWith('"') && col.endsWith('"')) col = col.slice(1, -1).replace(/""/g, '"')
     if (col !== '') out.push(col)
@@ -104,10 +104,11 @@ const EMBED_MODIFIERS = new Set(['order', 'limit', 'offset', 'or', 'and'])
 
 /** Split an embedded query-string key such as `posts.comments.limit`. */
 function classifyEmbeddedParam(key: string, value: string): EmbeddedParam {
-  const dot = key.lastIndexOf('.')
-  const prefix = key.slice(0, dot)
-  const last = key.slice(dot + 1)
-  const path = prefix.split('.')
+  // Quote/escape aware: a dot inside a quoted alias is not a path separator.
+  // `or`/`and` suffixes are logical params, not ordinary column filters.
+  const segments = splitKeySegments(key)
+  const last = segments[segments.length - 1]!
+  const path = segments.slice(0, -1)
   if (EMBED_MODIFIERS.has(last)) {
     return { path, kind: last as EmbeddedParam['kind'], key: last, value }
   }
@@ -125,8 +126,14 @@ function embedPathExists(items: SelectItem[], path: string[]): boolean {
 
 function decodeSegment(segment: string): string {
   try {
-    return decodeURIComponent(segment)
-  } catch {
+    const decoded = decodeURIComponent(segment)
+    // Validate resource name: no SQL injection, no path traversal
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(decoded)) {
+      throw pgrstError('PGRST100', `Invalid resource name: ${segment}`)
+    }
+    return decoded
+  } catch (err) {
+    if (err instanceof Error && 'code' in err && (err as any).code === 'PGRST100') throw err
     throw pgrstError('PGRST100', `Invalid URL path segment: ${segment}`)
   }
 }
@@ -143,7 +150,10 @@ export function parseRequest(raw: RawRequest, ctx: RequestParseContext): ParsedR
   const isRead = method === 'GET' || method === 'HEAD'
   const profileHeader = isRead ? raw.headers['accept-profile'] : raw.headers['content-profile']
   const schema = profileHeader ?? ctx.defaultSchema
-  if (!ctx.schemas.includes(schema)) {
+  // PostgreSQL unquoted identifiers are case-insensitive (folded to lowercase).
+  // Compare case-insensitively to match PostgREST behavior.
+  const normalizedSchemas = new Set(ctx.schemas.map((s) => s.toLowerCase()))
+  if (!normalizedSchemas.has(schema.toLowerCase())) {
     throw pgrstError(
       'PGRST106',
       `The schema must be one of the following: ${ctx.schemas.join(', ')}`,
@@ -165,6 +175,8 @@ export function parseRequest(raw: RawRequest, ctx: RequestParseContext): ParsedR
   let query: Array<[string, string]> | undefined
   let embedded: EmbeddedParam[] = []
   if (resource.kind === 'rpc') {
+    // For RPC calls, store all query params in `query` for the planner to
+    // classify as function args or filters based on the function signature.
     query = [...params].map(([key, value]) => [key, value])
   } else {
     const parsed = parseFilters(params)
@@ -174,23 +186,28 @@ export function parseRequest(raw: RawRequest, ctx: RequestParseContext): ParsedR
 
   const select: SelectItem[] = parseSelect(params.get('select') ?? undefined)
 
-  // A dotted filter/modifier (`posts.title=eq.x`, `posts.limit=5`) targets an embedded resource.
-  // If that embed is not in `select`, rejecting is safer than silently dropping the filter,
-  // which would return unfiltered rows.
-  for (const e of embedded) {
-    if (!embedPathExists(select, e.path)) {
-      throw pgrstError(
-        'PGRST100',
-        `Filter or modifier on '${[...e.path, e.key].filter((p) => p !== '').join('.')}' refers to an embedded resource that is not in select`,
-        { details: 'Add the embedded resource to select(), or remove the dotted filter/modifier.' }
-      )
+  // A dotted filter/modifier (`posts.title=eq.x`, `posts.limit=5`) targets an embedded
+  // resource on reads. If that embed is not in `select`, rejecting is safer than
+  // silently dropping the filter, which would return unfiltered rows. Mutations
+  // compile relation-prefixed filters to EXISTS and do not require a return
+  // representation embed, so the same restriction does not apply to them.
+  if (isRead) {
+    for (const e of embedded) {
+      if (!embedPathExists(select, e.path)) {
+        throw pgrstError(
+          'PGRST100',
+          `Filter or modifier on '${[...e.path, e.key].filter((p) => p !== '').join('.')}' refers to an embedded resource that is not in select`,
+          { details: 'Add the embedded resource to select(), or remove the dotted filter/modifier.' }
+        )
+      }
     }
   }
 
-  const order = parseOrder(params.get('order') ?? '')
+  // Honour every `order` param (URLSearchParams.get() would keep only the first).
+  const order = parseOrder(params.getAll('order').join(','))
   const limit = parseNumber(params.get('limit'), 'limit')
   const offset = parseNumber(params.get('offset'), 'offset')
-  const onConflict = params.get('on_conflict')
+  const onConflict = parseColumns(params.get('on_conflict'))
   const columns = parseColumns(params.get('columns'))
   const prefer = parsePrefer(raw.headers['prefer'])
   const accept = parseAccept(raw.headers['accept'])
@@ -203,15 +220,44 @@ export function parseRequest(raw: RawRequest, ctx: RequestParseContext): ParsedR
     if (!Number.isSafeInteger(n) || n <= 0) {
       throw pgrstError('PGRST100', `Invalid timeout: ${timeoutRaw}`)
     }
-    timeoutMs = n
+    // Cap timeout at 1 hour (3600000ms) to prevent abuse
+    const MAX_TIMEOUT_MS = 3600000
+    timeoutMs = Math.min(n, MAX_TIMEOUT_MS)
   }
 
   let body: unknown
   if (raw.body !== undefined && raw.body !== '') {
-    try {
-      body = JSON.parse(raw.body)
-    } catch {
-      throw pgrstError('PGRST102', 'Invalid request body: malformed JSON')
+    const contentType = raw.headers['content-type'] ?? ''
+    if (contentType.includes('application/json')) {
+      try {
+        body = JSON.parse(raw.body)
+      } catch {
+        throw pgrstError('PGRST102', 'Invalid request body: malformed JSON')
+      }
+    } else if (contentType.includes('application/x-www-form-urlencoded')) {
+      // Parse urlencoded body
+      const searchParams = new URLSearchParams(raw.body)
+      body = Object.fromEntries(searchParams)
+    } else if (contentType.includes('multipart/form-data')) {
+      // For multipart, we'd need a proper parser - for now, throw a clear error
+      throw pgrstError(
+        'PGRST100',
+        'multipart/form-data is not supported. Use application/json or application/x-www-form-urlencoded.'
+      )
+    } else if (contentType !== '') {
+      // An explicit, unsupported media type must fail loudly: silently treating
+      // e.g. `text/plain` or `application/xml` as JSON hides malformed payloads.
+      throw pgrstError(
+        'PGRST100',
+        `Unsupported content-type for request body: ${contentType}. Use application/json or application/x-www-form-urlencoded.`
+      )
+    } else {
+      // No content-type header: keep the historical JSON default.
+      try {
+        body = JSON.parse(raw.body)
+      } catch {
+        throw pgrstError('PGRST102', 'Invalid request body: malformed JSON')
+      }
     }
   }
 
@@ -226,7 +272,7 @@ export function parseRequest(raw: RawRequest, ctx: RequestParseContext): ParsedR
     order,
     limit,
     offset,
-    onConflict: onConflict ? onConflict.split(',').map((s) => s.trim()) : undefined,
+    onConflict: onConflict,
     columns,
     count: prefer.count,
     returnRepresentation: prefer.returnRepresentation,

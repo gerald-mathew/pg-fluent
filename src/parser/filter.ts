@@ -1,5 +1,5 @@
 import { PgFluentError } from '../errors/index.js'
-import { splitTopLevel } from './select.js'
+import { escapedJsonChar, hasJsonPathOperator, splitTopLevel } from './select.js'
 import type { ColumnPath, FilterCondition, FilterNode, FilterOperator } from './types.js'
 
 const OPERATORS = new Set<string>([
@@ -34,38 +34,96 @@ function parseError(message: string): PgFluentError {
   return new PgFluentError('PGFLUENT_INVALID_QUERY', `Invalid filter: ${message}`)
 }
 
+/** Split a dotted key into segments, respecting double quotes and escapes. */
+export function splitKeySegments(key: string): string[] {
+  const out: string[] = []
+  let current = ''
+  let quoted = false
+  for (let i = 0; i < key.length; i++) {
+    const escaped = escapedJsonChar(key, i)
+    if (escaped && !quoted) {
+      current += escaped.char
+      i = escaped.next - 1
+      continue
+    }
+    const c = key[i]!
+    if (c === '"') {
+      if (quoted && key[i + 1] === '"') {
+        current += '"'
+        i++
+        continue
+      }
+      quoted = !quoted
+      continue
+    }
+    if (c === '.' && !quoted) {
+      out.push(current)
+      current = ''
+      continue
+    }
+    current += c
+  }
+  out.push(current)
+  return out
+}
+
 /**
  * Parse a query-string key into an optional embedded relation path and a
  * column path (with JSON access steps).
  */
 export function parseKeyPath(key: string): { relation: string[]; path: ColumnPath } {
-  if (key.includes('->')) {
-    return { relation: [], path: parseJsonPath(key) }
+  // `->` inside a quoted identifier names a plain column, not a JSON access;
+  // `\-` is the escape for a literal hyphen inside an unquoted key.
+  if (hasJsonPathOperator(key)) return { relation: [], path: parseJsonPath(key) }
+  const segments = splitKeySegments(key)
+  if (segments.length === 1) return { relation: [], path: { base: segments[0] ?? '', steps: [] } }
+  return {
+    relation: segments.slice(0, -1),
+    path: { base: segments[segments.length - 1]!, steps: [] },
   }
-  const dot = key.lastIndexOf('.')
-  if (dot === -1) return { relation: [], path: { base: key, steps: [] } }
-  const relation = key.slice(0, dot).split('.')
-  return { relation, path: { base: key.slice(dot + 1), steps: [] } }
 }
 
 function parseJsonPath(input: string): ColumnPath {
   const parts: string[] = []
   let current = ''
+  let quoted = false
   let i = 0
   while (i < input.length) {
-    if (input.startsWith('->>', i)) {
+    if (!quoted) {
+      const escaped = escapedJsonChar(input, i)
+      if (escaped) {
+        current += escaped.char
+        i = escaped.next
+        continue
+      }
+    }
+    const c = input[i]!
+    if (c === '"') {
+      if (quoted && input[i + 1] === '"') {
+        current += '"'
+        i += 2
+        continue
+      }
+      quoted = !quoted
+      i++
+      continue
+    }
+    if (!quoted && input.startsWith('->>', i)) {
       parts.push(current, '->>')
       current = ''
       i += 3
-    } else if (input.startsWith('->', i)) {
+      continue
+    }
+    if (!quoted && input.startsWith('->', i)) {
       parts.push(current, '->')
       current = ''
       i += 2
-    } else {
-      current += input[i]
-      i++
+      continue
     }
+    current += c
+    i++
   }
+  if (quoted) throw parseError(`unterminated quoted identifier in ${JSON.stringify(input)}`)
   parts.push(current)
   const base = parts[0]!
   if (base === '') throw parseError(`empty column in ${JSON.stringify(input)}`)
@@ -76,6 +134,7 @@ function parseJsonPath(input: string): ColumnPath {
     if ((op !== '->' && op !== '->>') || key === undefined || key === '') {
       throw parseError(`malformed JSON path in ${JSON.stringify(input)}`)
     }
+    // The decoded key is passed through as-is; renderColumn binds it verbatim.
     steps.push({ op, key })
   }
   return { base, steps }
@@ -88,9 +147,10 @@ interface ParsedOperator {
 }
 
 function parseOperatorToken(token: string): ParsedOperator {
-  const m = /^([a-z]+)(?:\(([^()]*)\))?$/.exec(token)
+  const m = /^([a-z]+)(?:\(([^()]*)\))?$/i.exec(token)
   if (!m) throw parseError(`unknown operator ${JSON.stringify(token)}`)
-  const name = m[1]! as FilterOperator
+  // findOperatorStart() matches case-insensitively, so normalise here too.
+  const name = m[1]!.toLowerCase() as FilterOperator
   const arg = m[2]
   if (!OPERATORS.has(name)) throw parseError(`unknown operator ${JSON.stringify(name)}`)
   if (name === 'like' || name === 'ilike') {
@@ -109,7 +169,7 @@ function parseOperatorToken(token: string): ParsedOperator {
 function parseOperatorAndValue(raw: string, column: ColumnPath, relation: string[]): FilterCondition {
   let negated = false
   let rest = raw
-  if (rest.startsWith('not.')) {
+  if (/^not\./i.test(rest)) {
     negated = true
     rest = rest.slice(4)
   }
@@ -134,37 +194,72 @@ function parseOperatorAndValue(raw: string, column: ColumnPath, relation: string
  * Locate where the column key ends and the operator begins in a logical
  * expression like `pf_posts.title.not.eq.hello` or `meta->>author.eq.gerald`.
  * The column may contain relation segments and JSON path operators, so the
- * first `.`-separated segment that names a known operator wins.
+ * LAST `.`-separated segment that names a known operator wins (to handle
+ * column/relation names that match operator keywords like 'like', 'in', etc.).
  */
 function findOperatorStart(token: string): number {
+  let lastMatch = -1
   for (let i = 0; i < token.length; i++) {
     if (token[i] !== '.') continue
     const rest = token.slice(i + 1)
     const seg = rest.startsWith('not.') ? rest.slice(4) : rest
     const match = /^[a-z]+/i.exec(seg)
-    if (match && OPERATORS.has(match[0].toLowerCase())) return i + 1
+    if (match && OPERATORS.has(match[0].toLowerCase())) {
+      lastMatch = i + 1
+    }
   }
-  return -1
+  return lastMatch
+}
+
+/** Parse a plain, dotted relation prefix (`posts.comments`), if it is one. */
+function relationFromPrefix(prefix: string): string[] | undefined {
+  if (prefix === '') return []
+  if (hasJsonPathOperator(prefix)) return undefined
+  const segments = splitKeySegments(prefix)
+  if (segments.some((s) => !/^(?:[A-Za-z_][A-Za-z0-9_]*|"[^"]+")$/.test(s))) return undefined
+  // A trailing operator keyword means this was a filter value, not a relation.
+  if (OPERATORS.has(segments[segments.length - 1]!.toLowerCase())) return undefined
+  return segments
 }
 
 /** Parse a logical expression body, e.g. `a.eq.1,and(b.gt.2,c.lt.3)`. */
 function parseExpression(token: string, relation: string[]): FilterNode {
   const trimmed = token.trim()
+  let kind: 'and' | 'or' | undefined
+  let inner = ''
+  let combined = relation
   const logical = /^(and|or)\((.*)\)$/s.exec(trimmed)
   if (logical) {
-    const inner = logical[2]!
+    kind = logical[1] as 'and' | 'or'
+    inner = logical[2]!
+  } else {
+    // A relation-qualified logical group (`posts.and(...)`, `posts.comments.or(...)`)
+    // must hand its relation to every child, not only to the group node. Match
+    // the logical call as a suffix so a '.' inside a nested expression does not
+    // split the relation prefix in the wrong place.
+    const qualified = /^(.*)\.(and|or)\((.*)\)$/s.exec(trimmed)
+    if (qualified) {
+      const prefixRelation = relationFromPrefix(qualified[1]!)
+      if (prefixRelation) {
+        kind = qualified[2] as 'and' | 'or'
+        inner = qualified[3]!
+        combined = [...relation, ...prefixRelation]
+      }
+    }
+  }
+  if (kind !== undefined) {
     const nodes = splitTopLevel(inner, ',')
       .map((t) => t.trim())
       .filter((t) => t !== '')
-      .map((t) => parseExpression(t, relation))
-    return { kind: logical[1] as 'and' | 'or', nodes, relation: relation.length ? relation : undefined }
+      .map((t) => parseExpression(t, combined))
+    return { kind, nodes, relation: combined.length ? combined : undefined }
   }
   const opStart = findOperatorStart(trimmed)
   if (opStart === -1) throw parseError(`malformed expression ${JSON.stringify(token)}`)
   const key = trimmed.slice(0, opStart - 1)
   const { relation: rel, path } = parseKeyPath(key)
-  const combined = rel.length ? [...relation, ...rel] : relation
-  return parseOperatorAndValue(trimmed.slice(opStart), path, combined)
+  const combinedFilterRelation = rel.length ? [...relation, ...rel] : relation
+  return parseOperatorAndValue(trimmed.slice(opStart), path, combinedFilterRelation)
 }
 
 /** The reserved query-string keys that are not filters. */
@@ -178,10 +273,6 @@ const RESERVED = new Set([
   'or',
   'and',
 ])
-
-const FILTER_GUARDED_KEYS = new Set(['select', 'on_conflict', 'columns'])
-
-const EMBEDDED_SUFFIX = /\.(order|limit|offset|or|and)$/
 
 /**
  * Parse every non-reserved query-string parameter into filter nodes.
@@ -215,15 +306,19 @@ export function parseFilters(params: URLSearchParams): ParsedFilters {
       continue
     }
     if (RESERVED.has(key)) {
-      // `select`, `on_conflict` and `columns` are not filters. If one of them carries a filter
-      // value (e.g. `.eq('select', 1)` arrives as `select=eq.1`) a column is being filtered by a
-      // reserved name; reject instead of silently dropping the filter.
-      if (FILTER_GUARDED_KEYS.has(key) && looksLikeFilterValue(value)) {
+      // Reserved keys are never filters. Deterministic rule: a filter-shaped
+      // value (`.eq(...)`, including `not.` and case variants) is rejected,
+      // anything else is ignored. Embedded `or`/`and` keys (e.g. `posts.or`)
+      // are not reserved: they fall through to `embedded` and are routed as
+      // logical params by classifyEmbeddedParam().
+      if (looksLikeFilterValue(value)) {
         throw parseError(`'${key}' is a reserved parameter name and cannot be used as a filter column`)
       }
       continue
     }
-    if (EMBEDDED_SUFFIX.test(key) || key.includes('.')) {
+    // Split with quote/escape awareness so a dot inside a quoted JSON key is
+    // not mistaken for an embedded-resource path.
+    if (splitKeySegments(key).length > 1) {
       embedded.push({ key, value })
       continue
     }
@@ -239,12 +334,12 @@ export function parseFilters(params: URLSearchParams): ParsedFilters {
  */
 export function looksLikeFilterValue(value: string): boolean {
   let rest = value
-  if (rest.startsWith('not.')) rest = rest.slice(4)
+  if (/^not\./i.test(rest)) rest = rest.slice(4)
   const dot = rest.indexOf('.')
   if (dot <= 0) return false
   const token = rest.slice(0, dot)
-  const m = /^([a-z]+)(?:\(([^()]*)\))?$/.exec(token)
-  return m !== null && OPERATORS.has(m[1]!)
+  const m = /^([a-z]+)(?:\(([^()]*)\))?$/i.exec(token)
+  return m !== null && OPERATORS.has(m[1]!.toLowerCase())
 }
 
 function stripParens(value: string): string {
@@ -273,8 +368,9 @@ export function parseListLiteral(raw: string): string[] {
       quoted = !quoted
       continue
     }
-    if (c === '\\' && quoted && inner[i + 1] === '"') {
-      current += '"'
+    if (c === '\\' && i + 1 < inner.length) {
+      // A backslash escapes the next character, including separators and quotes.
+      current += inner[i + 1]
       i++
       continue
     }

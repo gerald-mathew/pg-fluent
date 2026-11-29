@@ -5,7 +5,15 @@ import { quoteCast, quoteIdent } from './quote.js'
 export class ParamBag {
   readonly values: unknown[] = []
 
+  private static readonly MAX_PARAMS = 65535
+
   add(value: unknown): string {
+    if (this.values.length >= ParamBag.MAX_PARAMS) {
+      throw new PgFluentError(
+        'PGFLUENT_INVALID_QUERY',
+        `Query parameter limit exceeded (max ${ParamBag.MAX_PARAMS}). Use fewer filters/IN values or split the request.`
+      )
+    }
     this.values.push(value)
     return `$${this.values.length}`
   }

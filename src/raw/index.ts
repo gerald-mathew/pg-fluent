@@ -1,3 +1,4 @@
+import { PgFluentError } from '../errors/index.js'
 import type { ClassifiedError } from '../errors/index.js'
 import type { Executor } from '../exec/executor.js'
 import { classifyError } from '../response/error.js'
@@ -156,11 +157,39 @@ export function makeIdentifier(name: string): IdentifierFragment {
   return { __pgflIdent: true, name }
 }
 
+/**
+ * Opt-in for raw SQL text that carries no bound parameters. Passing a
+ * template literal with interpolated values to `db.unsafe(...)` produces
+ * exactly that shape, so it requires an explicit acknowledgement. Calls
+ * that bind values are the library's normal programmatic path and stay
+ * unguarded.
+ */
+let allowUnsafeSql = false
+
+/** Enable/disable the parameterless `runUnsafe()` guard. */
+export function setAllowUnsafeSql(enabled: boolean): void {
+  allowUnsafeSql = enabled
+}
+
+export function isUnsafeSqlAllowed(): boolean {
+  return allowUnsafeSql
+}
+
 export function runUnsafe<T = Record<string, unknown>>(
   executor: Executor,
   text: string,
   params: readonly unknown[] = []
 ): Promise<RawResult<T>> {
+  if (!allowUnsafeSql && params.length === 0) {
+    throw new PgFluentError(
+      'PGFLUENT_INVALID_QUERY',
+      'runUnsafe() requires opt-in via setAllowUnsafeSql(true) for raw SQL text with no bound parameters.',
+      {
+        details: 'Interpolating values into SQL text is unsafe.',
+        hint: 'Use the sql tag (db.sql`...`) or pass values as bound parameters: db.unsafe(text, [value]).',
+      }
+    )
+  }
   return executeRaw<T>(executor, text, [...params])
 }
 

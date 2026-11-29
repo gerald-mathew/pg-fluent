@@ -23,6 +23,8 @@ const PREFIX: ReadonlyArray<readonly [string, number]> = [
   ['09', 500], // triggered action exception
   ['0L', 403], // invalid grantor
   ['0P', 403], // invalid role specification
+  ['22', 400], // data exception
+  ['23', 409], // integrity constraint violation
   ['25', 500], // invalid transaction state
   ['28', 403], // invalid auth specification
   ['2D', 500], // invalid transaction termination
@@ -101,7 +103,6 @@ export const PGFLUENT_STATUS: Readonly<Record<string, number>> = {
 export function statusFromSqlState(sqlstate: string | undefined): number {
   if (!sqlstate) return 500
   const code = sqlstate.toUpperCase()
-  if (code in PGRST) return PGRST[code]!
   if (code in EXACT) return EXACT[code]!
   // Custom RAISE of the form PT402 -> 402
   const ptMatch = /^PT(\d{3})$/.exec(code)
@@ -112,5 +113,6 @@ export function statusFromSqlState(sqlstate: string | undefined): number {
   for (const [prefix, status] of PREFIX) {
     if (code.startsWith(prefix)) return status
   }
+  if (code in PGRST) return PGRST[code]!
   return 400
 }

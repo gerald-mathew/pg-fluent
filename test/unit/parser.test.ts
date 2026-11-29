@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { parseRequest } from '../../src/parser/request.js'
 import { parseSelect } from '../../src/parser/select.js'
-import { parseFilters } from '../../src/parser/filter.js'
+import { parseFilters, parseListLiteral } from '../../src/parser/filter.js'
 import { parseOrder } from '../../src/parser/order.js'
 
 const ctx = { schemas: ['public', 'billing'], defaultSchema: 'public' }
@@ -33,6 +33,13 @@ describe('parseSelect', () => {
       path: { base: 'meta', steps: [{ op: '->>', key: 'city' }] },
     })
     expect(items[3]).toMatchObject({ kind: 'column', path: { base: 'age' }, cast: 'text' })
+  })
+
+  it('parses cast type modifiers', () => {
+    expect(parseSelect('amount::numeric(10,2)')[0]).toMatchObject({
+      kind: 'column',
+      cast: 'numeric(10,2)',
+    })
   })
 
   it('parses aggregates', () => {
@@ -99,6 +106,10 @@ describe('parseFilters', () => {
     expect(atree.nodes[0]!.value).toBe('{a,b}')
   })
 
+  it('honours backslash escapes in list literals', () => {
+    expect(parseListLiteral('(a\\,b,c)')).toEqual(['a,b', 'c'])
+  })
+
   it('rejects unknown operators', () => {
     expect(() => parseFilters(new URLSearchParams('a=bogus.1'))).toThrow()
   })
@@ -109,6 +120,11 @@ describe('parseOrder', () => {
     const terms = parseOrder('name.desc.nullslast,age.asc')
     expect(terms[0]).toMatchObject({ column: { base: 'name' }, ascending: false, nullsFirst: false })
     expect(terms[1]).toMatchObject({ column: { base: 'age' }, ascending: true })
+  })
+
+  it('rejects conflicting duplicate modifiers', () => {
+    expect(errorCode(() => parseOrder('id.asc.desc'))).toBe('PGFLUENT_INVALID_QUERY')
+    expect(errorCode(() => parseOrder('id.nullsfirst.nullslast'))).toBe('PGFLUENT_INVALID_QUERY')
   })
 })
 
@@ -153,6 +169,11 @@ describe('parseRequest', () => {
     expect(errorCode(() => req('todos', { method: 'POST', body: '{not json' }))).toBe('PGRST102')
   })
 
+  it('parses quoted CSV column names containing commas', () => {
+    const parsed = req('todos?columns="id,name",done')
+    expect(parsed.columns).toEqual(['id,name', 'done'])
+  })
+
   it('rejects non-safe-integer limit and offset values', () => {
     expect(errorCode(() => req('todos?limit=1e21'))).toBe('PGRST100')
     expect(errorCode(() => req('todos?limit=1.5'))).toBe('PGRST100')
@@ -177,6 +198,38 @@ describe('dropped-filter guards', () => {
     expect(errorCode(() => req('users?select=eq.1'))).toBe('PGFLUENT_INVALID_QUERY')
     expect(errorCode(() => req('users?columns=eq.1'))).toBe('PGFLUENT_INVALID_QUERY')
     expect(errorCode(() => req('users?on_conflict=neq.1'))).toBe('PGFLUENT_INVALID_QUERY')
+  })
+
+  it('handles column/relation names matching operator keywords (operator collision)', () => {
+    // Column named "like" with eq operator
+    const params1 = new URLSearchParams('like=eq.5')
+    const { filters: f1 } = parseFilters(params1)
+    expect(f1[0]).toMatchObject({ kind: 'condition', operator: 'eq', value: '5' })
+    expect((f1[0] as { kind: 'condition'; column: { base: string } }).column.base).toBe('like')
+
+    // Relation "posts" with column "like" and eq operator - goes to embedded
+    const params2 = new URLSearchParams('posts.like=eq.hello')
+    const { embedded: e2 } = parseFilters(params2)
+    expect(e2[0]!.key).toBe('posts.like')
+    expect(e2[0]!.value).toBe('eq.hello')
+
+    // Column "in" with cs operator
+    const params3 = new URLSearchParams('in=cs.{a,b}')
+    const { filters: f3 } = parseFilters(params3)
+    expect(f3[0]).toMatchObject({ kind: 'condition', operator: 'cs', value: '{a,b}' })
+    expect((f3[0] as { kind: 'condition'; column: { base: string } }).column.base).toBe('in')
+
+    // Column "is" with eq operator
+    const params4 = new URLSearchParams('is=eq.true')
+    const { filters: f4 } = parseFilters(params4)
+    expect(f4[0]).toMatchObject({ kind: 'condition', operator: 'eq', value: 'true' })
+    expect((f4[0] as { kind: 'condition'; column: { base: string } }).column.base).toBe('is')
+
+    // Nested: relation "match" with column "name" - goes to embedded
+    const params5 = new URLSearchParams('match.name=eq.foo')
+    const { embedded: e5 } = parseFilters(params5)
+    expect(e5[0]!.key).toBe('match.name')
+    expect(e5[0]!.value).toBe('eq.foo')
   })
 
   it('still accepts normal select/columns/on_conflict values', () => {

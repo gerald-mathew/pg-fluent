@@ -22,7 +22,11 @@ interface CallArg {
 /** JSON/JSONB arguments must be sent as JSON text, not a Postgres array literal. */
 function jsonCast(type: string): string | null {
   const normalized = type.trim().toLowerCase()
-  return normalized === 'json' || normalized === 'jsonb' ? normalized : null
+  // Handle schema-qualified types like "public.jsonb" or just "jsonb"
+  const baseType = normalized.includes('.') ? normalized.split('.').pop()! : normalized
+  const scalar = baseType.replace(/\[\]$/, '')
+  if (scalar !== 'json' && scalar !== 'jsonb') return null
+  return baseType.endsWith('[]') ? `${scalar}[]` : scalar
 }
 
 function argNameSet(fn: FunctionInfo): Set<string> {
@@ -98,6 +102,48 @@ function buildPositionalArgs(fn: FunctionInfo, body: unknown[]): CallArg[] {
   return fn.args.map((arg, i) => ({ name: arg.name, value: body[i], cast: jsonCast(arg.type) }))
 }
 
+/** How plausibly a JavaScript argument value maps to a PostgreSQL type. */
+function typeScore(type: string, value: unknown): number {
+  if (value === null || value === undefined) return 1
+  const normalized = type.trim().toLowerCase()
+  const base = normalized.replace(/\[\]$/, '').replace(/^.*\./, '')
+  if (Array.isArray(value)) return normalized.endsWith('[]') ? 3 : 0
+  if (typeof value === 'boolean') return /^(boolean|bool)$/.test(base) ? 3 : 0
+  if (typeof value === 'number') {
+    return /int|numeric|decimal|real|double|float|money|oid/.test(base) ? 3 : 0
+  }
+  if (typeof value === 'string') {
+    if (/^(json|jsonb)$/.test(base)) return /^[{[]/.test(value.trim()) ? 2 : 1
+    if (
+      /^(text|varchar|character varying|char|character|citext|uuid|date|time|timestamp|timestamptz|interval|inet|cidr|macaddr|name)$/.test(
+        base
+      )
+    ) {
+      return 3
+    }
+    return 1
+  }
+  if (typeof value === 'object') return /^(json|jsonb|record|composite)$/.test(base) ? 3 : 0
+  return 0
+}
+
+/** Disambiguate positional overloads of the same arity by argument types. */
+function pickPositional(
+  schema: string,
+  name: string,
+  overloads: FunctionInfo[],
+  body: unknown[]
+): FunctionInfo {
+  const ranked = overloads.map((fn) => ({
+    fn,
+    score: fn.args.reduce((sum, arg, i) => sum + typeScore(arg.type, body[i]), 0),
+  }))
+  const best = Math.max(...ranked.map((r) => r.score))
+  const top = ranked.filter((r) => r.score === best).map((r) => r.fn)
+  if (top.length === 1) return top[0]!
+  throw ambiguous(schema, name, best === 0 ? overloads : top)
+}
+
 function renderCall(
   schema: string,
   name: string,
@@ -111,7 +157,17 @@ function renderCall(
     .join(', ')
   return {
     fromExpr: `${quoteQualified(schema, name)}(${clause})`,
-    values: args.map((a) => (a.cast && typeof a.value !== 'string' ? JSON.stringify(a.value) : a.value)),
+    values: args.map((a) => {
+      if (!a.cast) return a.value
+      // A JSON array parameter needs one JSON text value per element so the
+      // driver emits a Postgres array literal that can be cast to json[]/jsonb[].
+      if (a.cast.endsWith('[]') && Array.isArray(a.value)) {
+        return a.value.map((item) =>
+          typeof item === 'string' ? item : JSON.stringify(item)
+        )
+      }
+      return typeof a.value === 'string' ? a.value : JSON.stringify(a.value)
+    }),
   }
 }
 
@@ -147,7 +203,15 @@ function finish(
   values: unknown[],
   maxRows: number
 ): ReadPlan {
-  if (!fn.returnsRows) return planScalar(fn, fromExpr, values)
+  if (!fn.returnsRows) {
+    if (req.filters.length > 0) {
+      throw new PostgrestRequestError(
+        'PGRST100',
+        'Filtering is not supported for scalar RPC results'
+      )
+    }
+    return planScalar(fn, fromExpr, values)
+  }
   const effective = fn.returnsSet ? req : { ...req, single: true }
   return planSelectCore(effective, { maxRows }, fromExpr, values)
 }
@@ -172,7 +236,7 @@ export async function planRpc(req: ParsedRequest, options: RpcOptions): Promise<
     if (Array.isArray(body)) {
       const byArity = overloads.filter((f) => f.args.length === body.length)
       if (byArity.length === 0) throw notFound(schema, name, [])
-      fn = byArity.length === 1 ? byArity[0]! : ambiguous(schema, name, byArity)
+      fn = byArity.length === 1 ? byArity[0]! : pickPositional(schema, name, byArity, body)
       args = buildPositionalArgs(fn, body)
     } else if (body !== undefined && body !== null && typeof body === 'object') {
       const obj = body as Record<string, unknown>
@@ -199,11 +263,15 @@ export async function planRpc(req: ParsedRequest, options: RpcOptions): Promise<
       args = buildNamedArgs(fn, new Map())
     }
   } else {
+    const allArgNames = new Set(
+      overloads.flatMap((f) => f.args.map((a) => a.name).filter((n): n is string => Boolean(n)))
+    )
     const argEntries: Array<[string, string]> = []
     const rest: Array<[string, string]> = []
     for (const [key, value] of req.query ?? []) {
       if (RESERVED.has(key)) continue
-      if (looksLikeFilterValue(value)) rest.push([key, value])
+      if (allArgNames.has(key)) argEntries.push([key, value])
+      else if (looksLikeFilterValue(value)) rest.push([key, value])
       else argEntries.push([key, value])
     }
     fn = pickOverload(schema, name, overloads, argEntries.map(([k]) => k))

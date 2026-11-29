@@ -10,10 +10,12 @@ import {
   makeIdentifier,
   makeSqlTag,
   runUnsafe,
+  setAllowUnsafeSql,
   type IdentifierFragment,
   type RawResult,
   type SqlTag,
 } from './raw/index.js'
+import { buildErrorResponse, classifyError } from './response/error.js'
 import type { ConnectionConfig, RoutedConnectionConfig, SingleConnectionConfig } from './connections/types.js'
 import { isRouted } from './connections/types.js'
 import { RoutingExecutor } from './connections/router.js'
@@ -89,8 +91,8 @@ export interface PgFluentExtras<Database = unknown> {
   connection(name: string): PgFluentClient<Database>
   /** Force this read to execute against the primary instance. */
   primary(): PgFluentClient<Database>
-  /** Clear the schema cache. */
-  refreshSchema(): void
+  /** Clear the schema cache and wait for in-flight catalog loads. */
+  refreshSchema(): Promise<void>
   /** Send a PostgreSQL notification. Payload is limited to 8000 bytes. */
   notify(channel: string, payload?: string): Promise<void>
   /**
@@ -135,9 +137,60 @@ export type PgFluentClient<Database = any> = PostgrestClient<
 
 export const DEFAULT_MAX_ROWS = 1000
 export const DEFAULT_STATEMENT_TIMEOUT_MS = 30000
-export const DEFAULT_RETRIES: RetryConfig = { max: 2, backoffMs: 50 }
+export const DEFAULT_RETRIES: RetryConfig = { max: 2, backoffMs: 50, idempotent: true }
 
 const ROLLBACK = Symbol('pgfluent.rollback')
+
+/** Shared by a client and every derived view (`primary()`, transaction clients). */
+interface ClosedState {
+  closed: boolean
+}
+
+function closedError(): PgFluentError {
+  return new PgFluentError('PGFLUENT_CLOSED', 'Client is closed')
+}
+
+/** Guard every executor entry point so use-after-close cannot reach `pg`. */
+function guardExecutor(executor: Executor, state: ClosedState): Executor {
+  const check = (): void => {
+    if (state.closed) throw closedError()
+  }
+  return {
+    query(text, values, ctx) {
+      check()
+      return executor.query(text, values, ctx)
+    },
+    transaction(fn, options) {
+      check()
+      return executor.transaction(fn, options)
+    },
+    queryWithSignal: executor.queryWithSignal
+      ? (text, values, signal, ctx) => {
+          check()
+          return executor.queryWithSignal!(text, values, signal, ctx)
+        }
+      : undefined,
+    stream: executor.stream
+      ? async function* (text, values, ctx) {
+          check()
+          yield* executor.stream!(text, values, ctx)
+        }
+      : undefined,
+  }
+}
+
+/** Guard the fetch boundary used by the PostgREST builders. */
+function guardFetch(fetchFn: typeof fetch, state: ClosedState): typeof fetch {
+  const guarded = ((input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    // Returning a classified response keeps the `{ data, error }` contract of
+    // the PostgREST builders (and `.throwOnError()` still throws the same code).
+    if (state.closed) return buildErrorResponse(closedError())
+    return fetchFn(input, init)
+  }) as typeof fetch
+  const schemaCache = (fetchFn as any)?._schemaCache
+  if (schemaCache !== undefined) (guarded as any)._schemaCache = schemaCache
+  return guarded
+}
 
 interface BuiltOptions {
   schemas: string[]
@@ -154,15 +207,20 @@ interface BuiltOptions {
   forcePrimary?: boolean
   /** Derived view client: `close()` is a no-op; shares the parent's pools. */
   view?: boolean
+  /** True for clients created inside `transaction()`. */
+  inTransaction?: boolean
+  /** Error listeners for pools to remove on close. */
+  poolErrorListeners?: Array<{ pool: pg.Pool; listener: (err: unknown) => void }>
+  /** Shared with derived clients so closing the root invalidates all views. */
+  closed: ClosedState
 }
 
 function buildPoolForSingle(
   config: SingleConnectionConfig,
-  statementTimeoutDefault: number | null,
-  onIdleError?: (err: unknown) => void
-): { pool: pg.Pool; owned: boolean } {
+  statementTimeoutDefault: number | null
+): { pool: pg.Pool; owned: boolean; onIdleError: (err: unknown) => void } {
   if (config.pool instanceof pg.Pool) {
-    return { pool: config.pool, owned: false }
+    return { pool: config.pool, owned: false, onIdleError: () => {} }
   }
   const poolConfig: pg.PoolConfig = {}
   if (config.connectionString !== undefined) poolConfig.connectionString = config.connectionString
@@ -173,17 +231,53 @@ function buildPoolForSingle(
   if (config.password !== undefined) poolConfig.password = config.password
   if (config.ssl !== undefined) poolConfig.ssl = config.ssl
   if (config.pool !== undefined && !(config.pool instanceof pg.Pool)) {
-    Object.assign(poolConfig, config.pool)
+    // Apply user pool config but prevent overriding critical settings
+    const { statement_timeout: _statementTimeout, ...userPoolConfig } = config.pool
+    Object.assign(poolConfig, userPoolConfig)
   }
 
   const timeout = config.statementTimeoutMs === undefined ? statementTimeoutDefault : config.statementTimeoutMs
   if (timeout !== null) poolConfig.statement_timeout = timeout
 
   const pool = new pg.Pool(poolConfig)
-  // Idle-client errors otherwise become uncaught 'error' events that crash the process.
-  if (onIdleError !== undefined) pool.on('error', onIdleError)
+  // The caller installs (and later removes) the real idle-error listener so we
+  // never leave an anonymous listener attached to a recreated/closed pool.
+  const onIdleError = (_err: unknown): void => {}
 
-  return { pool, owned: true }
+  return { pool, owned: true, onIdleError }
+}
+
+/**
+ * A LISTEN connection is a standalone `pg.Client`, so it needs the real
+ * connection settings rather than only `pool.options` (which can be empty or
+ * partial when the user supplied their own pool instance).
+ */
+function buildListenConfig(
+  config: SingleConnectionConfig,
+  pool: pg.Pool,
+  statementTimeoutDefault: number | null
+): pg.PoolConfig {
+  const listenConfig: pg.PoolConfig = { ...pool.options }
+  if (config.connectionString !== undefined) listenConfig.connectionString = config.connectionString
+  if (config.host !== undefined) listenConfig.host = config.host
+  if (config.port !== undefined) listenConfig.port = config.port
+  if (config.database !== undefined) listenConfig.database = config.database
+  if (config.user !== undefined) listenConfig.user = config.user
+  if (config.password !== undefined) listenConfig.password = config.password
+  if (config.ssl !== undefined) listenConfig.ssl = config.ssl
+  if (config.pool !== undefined && !(config.pool instanceof pg.Pool)) {
+    const { statement_timeout: _statementTimeout, ...userPoolConfig } = config.pool
+    Object.assign(listenConfig, userPoolConfig)
+  }
+  // Pool-only knobs have no meaning for a standalone client.
+  delete listenConfig.max
+  delete listenConfig.idleTimeoutMillis
+  delete listenConfig.connectionTimeoutMillis
+  delete listenConfig.maxUses
+  const timeout = config.statementTimeoutMs === undefined ? statementTimeoutDefault : config.statementTimeoutMs
+  if (timeout !== null) listenConfig.statement_timeout = timeout
+  else delete listenConfig.statement_timeout
+  return listenConfig
 }
 
 function buildClient<Database>(
@@ -196,10 +290,16 @@ function buildClient<Database>(
 ): PgFluentClient<Database> {
   installExtensions()
 
-  const fetchAdapter =
+  const closedState = options.closed
+  const checkClosed = (): void => {
+    if (closedState.closed) throw closedError()
+  }
+  const guardedExecutor = guardExecutor(executor, closedState)
+
+  const baseFetchAdapter =
     existingFetchAdapter ??
     createFetchAdapter({
-      executor,
+      executor: guardedExecutor,
       schemas: options.schemas,
       defaultSchema: options.defaultSchema,
       maxRows: options.maxRows,
@@ -215,6 +315,7 @@ function buildClient<Database>(
         return ctx
       },
     })
+  const fetchAdapter = guardFetch(baseFetchAdapter, closedState)
 
   const rest = new PostgrestClient<Database, ClientOptionsFor<Database>>(
     'http://pg-fluent.local',
@@ -233,16 +334,24 @@ function buildClient<Database>(
     }
   }
 
-  let closed = false
+  let closing: Promise<void> | null = null
+
   const runTransaction = async <T>(
     fn: (trx: PgFluentClient<Database>) => Promise<T>,
     txOptions?: TransactionOptions
   ): Promise<T> => {
+    checkClosed()
     try {
-      return await executor.transaction(async (tx) => {
+      return await guardedExecutor.transaction(async (tx) => {
         const trx = buildClient<Database>(tx, pool, false, undefined, {
           ...options,
+          closed: closedState,
+          // A transaction client gets its own fetch adapter / schema cache so
+          // catalog entries observed inside the transaction never leak to the
+          // parent. It is a view: closing it must not tear down shared pools.
           listener: undefined,
+          view: true,
+          inTransaction: true,
         })
         return fn(trx)
       }, txOptions)
@@ -255,42 +364,50 @@ function buildClient<Database>(
   const extras: PgFluentExtras<Database> = {
     $pool: pool,
     async close(closeOptions?: { timeoutMs?: number }): Promise<void> {
-      if (closed) return
-      closed = true
-      // Derived view clients share the parent's pools and listener; closing a view must not
-      // tear them down while the parent remains in use.
-      if (options.view) return
-      const pools = new Set<pg.Pool>()
-      if (owned) pools.add(pool)
-      for (const p of ownedPools ?? []) pools.add(p)
-      const tasks: Promise<unknown>[] = []
-      if (options.listener) tasks.push(options.listener.stop())
-      for (const p of pools) tasks.push(p.end())
-      if (tasks.length === 0) return
-      const timeoutMs = closeOptions?.timeoutMs
-      if (timeoutMs === undefined) {
-        await Promise.allSettled(tasks)
-        return
-      }
-      let timer: ReturnType<typeof setTimeout> | undefined
-      const guard = new Promise<never>((_resolve, reject) => {
-        timer = setTimeout(
-          () =>
-            reject(
-              new PgFluentError(
-                'PGFLUENT_CLOSED',
-                `Timed out closing the connection pool after ${timeoutMs} ms`
-              )
-            ),
-          timeoutMs
-        )
-        timer.unref?.()
-      })
-      try {
-        await Promise.race([Promise.allSettled(tasks).then(() => undefined), guard])
-      } finally {
-        if (timer !== undefined) clearTimeout(timer)
-      }
+      if (closing) return closing
+      closing = (async () => {
+        if (closedState.closed) return
+        // Derived view clients share the parent's pools and listener; closing a view must not
+        // tear them down while the parent remains in use.
+        if (options.view) return
+        closedState.closed = true
+        const pools = new Set<pg.Pool>()
+        if (owned) pools.add(pool)
+        for (const p of ownedPools ?? []) pools.add(p)
+        // Remove pool error listeners before ending pools to avoid memory leaks
+        for (const { pool: p, listener } of options.poolErrorListeners ?? []) {
+          p.off('error', listener)
+        }
+        const tasks: Promise<unknown>[] = []
+        if (options.listener) tasks.push(options.listener.stop())
+        for (const p of pools) tasks.push(p.end())
+        if (tasks.length === 0) return
+        const timeoutMs = closeOptions?.timeoutMs
+        if (timeoutMs === undefined) {
+          await Promise.allSettled(tasks)
+          return
+        }
+        let timer: ReturnType<typeof setTimeout> | undefined
+        const guard = new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new PgFluentError(
+                  'PGFLUENT_CLOSED',
+                  `Timed out closing the connection pool after ${timeoutMs} ms`
+                )
+              ),
+            timeoutMs
+          )
+          timer.unref?.()
+        })
+        try {
+          await Promise.race([Promise.allSettled(tasks).then(() => undefined), guard])
+        } finally {
+          if (timer !== undefined) clearTimeout(timer)
+        }
+      })()
+      return closing
     },
     transaction: runTransaction,
     savepoint<T>(fn: (trx: PgFluentClient<Database>) => Promise<T>): Promise<T> {
@@ -299,15 +416,32 @@ function buildClient<Database>(
     rollback(): never {
       throw ROLLBACK
     },
-    sql: makeSqlTag(executor),
-    unsafe: (text: string, params?: readonly unknown[]) => runUnsafe(executor, text, params),
+    sql: makeSqlTag(guardedExecutor),
+    async unsafe<T = Record<string, unknown>>(
+      text: string,
+      params?: readonly unknown[]
+    ): Promise<RawResult<T>> {
+      // `db.unsafe()` is the documented trusted-SQL escape hatch, so it is the
+      // explicit opt-in point for the lower-level parameterless-SQL guard.
+      // The closed check happens in the guarded executor and is returned as a
+      // classified `{ data, error }` result.
+      setAllowUnsafeSql(true)
+      try {
+        return await runUnsafe<T>(guardedExecutor, text, params)
+      } catch (err) {
+        const error = classifyError(err)
+        return { data: null, error, count: null, status: error.status, statusText: 'Error' }
+      }
+    },
     identifier: makeIdentifier,
     connection(name: string): PgFluentClient<Database> {
+      checkClosed()
       const c = options.getNamedClient?.(name)
       if (!c) throw new PgFluentError('PGFLUENT_INVALID_QUERY', `Unknown connection: ${name}`)
       return c as any
     },
     primary(): PgFluentClient<Database> {
+      checkClosed()
       // Return a derived client whose requests carry the primary header, instead of
       // permanently mutating the shared header set of this client.
       return buildClient<Database>(
@@ -315,19 +449,27 @@ function buildClient<Database>(
         pool,
         false,
         undefined,
-        { ...options, forcePrimary: true, view: true, listener: options.listener },
-        fetchAdapter
+        {
+          ...options,
+          closed: closedState,
+          forcePrimary: true,
+          view: true,
+          listener: options.listener,
+        },
+        baseFetchAdapter
       )
     },
-    refreshSchema(): void {
-      const schemaCache = (fetchAdapter as any)?._schemaCache
+    async refreshSchema(): Promise<void> {
+      checkClosed()
+      const schemaCache = (baseFetchAdapter as any)?._schemaCache
       if (schemaCache && typeof schemaCache.refresh === 'function') {
-        schemaCache.refresh()
+        await schemaCache.refresh()
       } else if (schemaCache && typeof schemaCache.clear === 'function') {
         schemaCache.clear()
       }
     },
     async notify(channel: string, payload?: string): Promise<void> {
+      checkClosed()
       assertChannel(channel)
       if (payload !== undefined && Buffer.byteLength(payload, 'utf8') > 8000) {
         throw new PgFluentError(
@@ -335,17 +477,18 @@ function buildClient<Database>(
           `NOTIFY payload exceeds the 8000 byte limit (${Buffer.byteLength(payload, 'utf8')} bytes)`
         )
       }
-      if (payload !== undefined) {
-        await extras.sql`SELECT pg_notify(${channel}, ${payload})`
-      } else {
-        await extras.sql`SELECT pg_notify(${channel})`
-      }
+      const text = payload !== undefined
+        ? 'SELECT pg_notify($1, $2)'
+        : 'SELECT pg_notify($1)'
+      const params = payload !== undefined ? [channel, payload] : [channel]
+      await guardedExecutor.query(text, params, { isListenNotify: true, forcePrimary: true })
     },
     async listen(
       channel: string,
       callback: (payload: string, meta: ListenMeta) => void,
       listenOptions?: ListenOptions
     ): Promise<ListenSubscription> {
+      checkClosed()
       assertChannel(channel)
       if (!options.listener) {
         throw new PgFluentError(
@@ -356,25 +499,28 @@ function buildClient<Database>(
       return options.listener.subscribe(channel, callback, listenOptions)
     },
     async unlisten(channel: string): Promise<void> {
+      checkClosed()
       assertChannel(channel)
       await options.listener?.unsubscribe(channel)
     },
     async unlistenAll(): Promise<void> {
+      checkClosed()
       await options.listener?.unlistenAll()
     },
-    copyFrom: (
+    async copyFrom(
       table: string,
       rows: readonly Record<string, unknown>[] | AsyncIterable<Record<string, unknown>>,
       copyOptions?: CopyFromOptions
-    ) => {
-      if (options.listener === undefined) {
-        return Promise.resolve<{ data: { rowCount: number } | null; error: unknown | null }>({
+    ): Promise<{ data: { rowCount: number } | null; error: unknown | null }> {
+      checkClosed()
+      if (options.inTransaction || options.listener === undefined) {
+        return {
           data: null,
           error: new PgFluentError(
             'PGFLUENT_INVALID_QUERY',
             'db.copyFrom() is not available inside a transaction'
           ),
-        })
+        }
       }
       return runCopy(pool, table, rows, copyOptions)
     },
@@ -398,7 +544,8 @@ export function createClient<Database = any>(config: PgFluentConfig = {}): PgFlu
   const namedClients = new Map<string, PgFluentClient<any>>()
   const getNamedClient = (name: string): PgFluentClient<any> | undefined => namedClients.get(name)
 
-  const buildOne = (name: string, cfg: PgFluentConfig): PgFluentClient<any> => {
+const buildOne = (name: string, cfg: PgFluentConfig): PgFluentClient<any> => {
+    const closedState: ClosedState = { closed: false }
     const instrument = new Instrument({
       logger: cfg.logger,
       onQuery: cfg.onQuery,
@@ -407,7 +554,7 @@ export function createClient<Database = any>(config: PgFluentConfig = {}): PgFlu
       telemetry: cfg.telemetry,
     })
 
-    // Idle pooled-client errors otherwise surface as uncaught 'error' events.
+  // Idle pooled-client errors otherwise surface as uncaught 'error' events.
     const onIdleError = (err: unknown): void => {
       cfg.logger?.error?.('pg-fluent: pooled client errored', {
         code: (err as { code?: unknown } | null)?.code,
@@ -416,26 +563,48 @@ export function createClient<Database = any>(config: PgFluentConfig = {}): PgFlu
     }
 
     let bundle
-    if (config.connections && config.connections[name]) {
+    const named = cfg.connections?.[name]
+    if (named) {
       bundle = (function () {
-        const c = config.connections![name]!
-        if (isRouted(c)) {
-          const routed = c as RoutedConnectionConfig
-          const primary = buildPoolForSingle(routed.primary, statementTimeoutDefault, onIdleError)
+        if (isRouted(named)) {
+          const routed = named as RoutedConnectionConfig
+          const primary = buildPoolForSingle(routed.primary, statementTimeoutDefault)
+          primary.pool.on('error', onIdleError)
           const replicas: Executor[] = []
-          const ownedPoolsArr: pg.Pool[] = []
+          const allPools: pg.Pool[] = []
+          if (primary.owned) allPools.push(primary.pool)
+          const poolErrorListeners: Array<{ pool: pg.Pool; listener: (err: unknown) => void }> = [
+            { pool: primary.pool, listener: onIdleError },
+          ]
           for (const rep of routed.replicas ?? []) {
-            const sp2 = buildPoolForSingle(rep, statementTimeoutDefault, onIdleError)
+            const sp2 = buildPoolForSingle(rep, statementTimeoutDefault)
+            sp2.pool.on('error', onIdleError)
             replicas.push(new PgExecutor(sp2.pool))
-            if (sp2.owned) ownedPoolsArr.push(sp2.pool)
+            if (sp2.owned) allPools.push(sp2.pool)
+            poolErrorListeners.push({ pool: sp2.pool, listener: onIdleError })
           }
           const executor = new RoutingExecutor({ primary: new PgExecutor(primary.pool), replicas })
-          // `ownedPools` holds only pools beyond the primary one; `close()` ends the primary
-          // via `owned` and the rest via `ownedPools` (no double `end()`).
-          return { executor, pool: primary.pool, owned: primary.owned, ownedPools: ownedPoolsArr }
+          return {
+            executor,
+            pool: primary.pool,
+            owned: primary.owned,
+            ownedPools: allPools,
+            poolErrorListeners,
+            listenConfig: buildListenConfig(routed.primary, primary.pool, statementTimeoutDefault),
+          }
         }
-        const sp = buildPoolForSingle(c as SingleConnectionConfig, statementTimeoutDefault, onIdleError)
-        return { executor: new PgExecutor(sp.pool), pool: sp.pool, owned: sp.owned, ownedPools: [] }
+        const c = named as SingleConnectionConfig
+        const sp = buildPoolForSingle(c, statementTimeoutDefault)
+        sp.pool.on('error', onIdleError)
+        const allPools = sp.owned ? [sp.pool] : []
+        return {
+          executor: new PgExecutor(sp.pool),
+          pool: sp.pool,
+          owned: sp.owned,
+          ownedPools: allPools,
+          poolErrorListeners: [{ pool: sp.pool, listener: onIdleError }],
+          listenConfig: buildListenConfig(c, sp.pool, statementTimeoutDefault),
+        }
       })()
     } else {
       const base: SingleConnectionConfig = {
@@ -449,8 +618,17 @@ export function createClient<Database = any>(config: PgFluentConfig = {}): PgFlu
         pool: cfg.pool,
         statementTimeoutMs: cfg.statementTimeoutMs,
       }
-      const sp = buildPoolForSingle(base, statementTimeoutDefault, onIdleError)
-      bundle = { executor: new PgExecutor(sp.pool), pool: sp.pool, owned: sp.owned, ownedPools: [] }
+      const sp = buildPoolForSingle(base, statementTimeoutDefault)
+      sp.pool.on('error', onIdleError)
+      const allPools = sp.owned ? [sp.pool] : []
+      bundle = {
+        executor: new PgExecutor(sp.pool),
+        pool: sp.pool,
+        owned: sp.owned,
+        ownedPools: allPools,
+        poolErrorListeners: [{ pool: sp.pool, listener: onIdleError }],
+        listenConfig: buildListenConfig(base, sp.pool, statementTimeoutDefault),
+      }
     }
 
   return buildClient<Database>(bundle.executor, bundle.pool, bundle.owned, bundle.ownedPools, {
@@ -461,7 +639,9 @@ export function createClient<Database = any>(config: PgFluentConfig = {}): PgFlu
     retries: cfg.retries ?? DEFAULT_RETRIES,
     instrument,
     getNamedClient,
-    listener: new ListenManager(bundle.pool.options),
+    closed: closedState,
+    listener: new ListenManager(bundle.listenConfig, { maxReconnectAttempts: 10 }),
+    poolErrorListeners: bundle.poolErrorListeners,
   }) as unknown as PgFluentClient<any>
 }
 

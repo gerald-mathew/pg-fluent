@@ -1,7 +1,7 @@
 import { PgFluentError } from '../errors/index.js'
 import { ParamBag, renderColumn } from '../sql/builder.js'
 import { parseListLiteral } from '../parser/filter.js'
-import type { FilterCondition, FilterNode, ResolvedRelationship } from '../parser/types.js'
+import type { FilterCondition, FilterNode, LogicalFilter, ResolvedRelationship } from '../parser/types.js'
 import { quoteIdent, quoteQualified } from '../sql/quote.js'
 
 const FTS_FN: Readonly<Record<string, string>> = {
@@ -28,11 +28,10 @@ function renderCondition(cond: FilterCondition, bag: ParamBag, alias: string): s
   let expr: string
   switch (cond.operator) {
     case 'eq':
-      expr = cond.value.toLowerCase() === 'null' ? `${col} IS NULL` : `${col} = ${bag.add(cond.value)}`
+      expr = `${col} = ${bag.add(cond.value)}`
       break
     case 'neq':
-      expr =
-        cond.value.toLowerCase() === 'null' ? `${col} IS NOT NULL` : `${col} <> ${bag.add(cond.value)}`
+      expr = `${col} <> ${bag.add(cond.value)}`
       break
     case 'gt':
       expr = `${col} > ${bag.add(cond.value)}`
@@ -70,7 +69,7 @@ function renderCondition(cond: FilterCondition, bag: ParamBag, alias: string): s
     case 'in': {
       const list = parseListLiteral(cond.value)
       if (list.length === 0) expr = 'FALSE'
-      else expr = `${col} IN (${list.map((v) => bag.add(v)).join(', ')})`
+      else expr = `${col} = ANY(${bag.add(list)})`
       break
     }
     case 'cs':
@@ -103,6 +102,9 @@ function renderCondition(cond: FilterCondition, bag: ParamBag, alias: string): s
     case 'wfts': {
       const fn = FTS_FN[cond.operator]!
       if (cond.config !== undefined) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?$/.test(cond.config)) {
+          throw invalid(`Invalid text search configuration: ${cond.config}`)
+        }
         expr = `${col} @@ ${fn}(${bag.add(cond.config)}::regconfig, ${bag.add(cond.value)})`
       } else {
         expr = `${col} @@ ${fn}(${bag.add(cond.value)})`
@@ -147,6 +149,14 @@ export interface WhereContext {
   baseAlias?: string
   /** Resolve an embedded relation by its first path segment. */
   resolveRel?: (relation: string) => ResolvedRelationship | undefined
+  /** Resolve a full dotted relation path to one relationship per hop. */
+  resolveChain?: (relation: string[]) => ResolvedRelationship[] | undefined
+  /** Shared counter for unique EXISTS aliases across a statement. */
+  aliasCounter?: { n: number }
+}
+
+function relationKey(relation: string[]): string {
+  return relation.join('.')
 }
 
 function joinCondition(
@@ -164,92 +174,89 @@ function joinCondition(
   return conditions.join(' AND ')
 }
 
-function relationExists(
-  rel: ResolvedRelationship,
-  condition: string,
+function resolveChain(relation: string[], ctx: WhereContext): ResolvedRelationship[] | undefined {
+  const chain = ctx.resolveChain?.(relation)
+  if (chain && chain.length === relation.length) return chain
+  if (relation.length === 1) {
+    const rel = ctx.resolveRel?.(relation[0]!)
+    if (rel) return [rel]
+  }
+  return undefined
+}
+
+function missingRelation(relation: string[]): PgFluentError {
+  return new PgFluentError(
+    'PGFLUENT_INVALID_QUERY',
+    `Could not resolve embedded relation '${relationKey(relation)}' for filtering`
+  )
+}
+
+/** Allocate aliases for an EXISTS chain; keep `pgfl_f` for single-hop filters. */
+function relationAliases(length: number, ctx: WhereContext): string[] {
+  return Array.from({ length }, () =>
+    length === 1 ? quoteIdent('pgfl_f') : quoteIdent(`pgfl_f${++ctx.aliasCounter!.n}`)
+  )
+}
+
+/** Nest one EXISTS per hop so filters can reach through multiple embeds. */
+function relationExistsChain(
+  chain: ResolvedRelationship[],
+  aliases: string[],
+  predicate: string,
   baseAlias: string,
   bag: ParamBag
 ): string {
-  const subAlias = quoteIdent('pgfl_f')
-  const from = quoteQualified(rel.table.schema, rel.table.name)
-  return `EXISTS (SELECT 1 FROM ${from} AS ${subAlias}\n    WHERE ${joinCondition(rel, baseAlias, subAlias, bag)} AND ${condition})`
+  let sql = predicate
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const from = quoteQualified(chain[i]!.table.schema, chain[i]!.table.name)
+    const parent = i === 0 ? baseAlias : aliases[i - 1]!
+    const parts = [joinCondition(chain[i]!, parent, aliases[i]!, bag), sql].filter((s) => s !== '')
+    sql = `EXISTS (SELECT 1 FROM ${from} AS ${aliases[i]} WHERE ${parts.join(' AND ')})`
+  }
+  return sql
 }
 
-/** Render a single relation-prefixed leaf condition as an EXISTS subquery. */
+/** Render a single relation-prefixed leaf condition as nested EXISTS subqueries. */
 function renderRelationCondition(
   cond: FilterCondition,
   bag: ParamBag,
   alias: string,
   ctx: WhereContext
 ): string {
-  if (cond.relation && cond.relation.length > 1) {
-    throw new PgFluentError(
-      'PGFLUENT_NOT_IMPLEMENTED',
-      'Filters reaching through multiple embedded relations are not supported yet'
-    )
-  }
-  const segment = cond.relation![0]!
-  const rel = ctx.resolveRel?.(segment)
-  if (!rel) {
-    throw new PgFluentError(
-      'PGFLUENT_INVALID_QUERY',
-      `Could not resolve embedded relation '${segment}' for filtering`
-    )
-  }
-  const baseAlias = ctx.baseAlias ?? alias
-  return relationExists(rel, renderCondition(cond, bag, quoteIdent('pgfl_f')),
-    baseAlias, bag)
+  const relation = cond.relation!
+  const chain = resolveChain(relation, ctx)
+  if (!chain) throw missingRelation(relation)
+  const aliases = relationAliases(relation.length, ctx)
+  const predicate = renderCondition(cond, bag, aliases[aliases.length - 1]!)
+  return relationExistsChain(chain, aliases, predicate, ctx.baseAlias ?? alias, bag)
 }
 
-/** Render a relation-prefixed logical subtree as a single EXISTS subquery. */
+/**
+ * Render a logical subtree that carries an explicit relation prefix as one
+ * EXISTS chain over that path. Nodes without a prefix are rendered branch by
+ * branch: each relation-prefixed leaf becomes its own EXISTS, which is how
+ * PostgREST treats `or=(posts.a.eq.x,posts.a.eq.y)` (either post may match).
+ */
 function renderRelationTree(
-  node: FilterNode,
+  node: LogicalFilter,
   bag: ParamBag,
   alias: string,
   ctx: WhereContext
 ): string {
-  if (node.kind !== 'and' && node.kind !== 'or') {
-    return renderRelationCondition(node as FilterCondition, bag, alias, ctx)
-  }
-  if (node.relation && node.relation.length > 1) {
-    throw new PgFluentError(
-      'PGFLUENT_NOT_IMPLEMENTED',
-      'Filters reaching through multiple embedded relations are not supported yet'
-    )
-  }
-  const segment = (node.relation ?? extractRelation(node))![0]!
-  const rel = ctx.resolveRel?.(segment)
-  if (!rel) {
-    throw new PgFluentError(
-      'PGFLUENT_INVALID_QUERY',
-      `Could not resolve embedded relation '${segment}' for filtering`
-    )
-  }
-  const subAlias = quoteIdent('pgfl_f')
-  const predicate = renderRelationStripped(node, bag, subAlias)
-  const baseAlias = ctx.baseAlias ?? alias
-  return relationExists(rel, predicate, baseAlias, bag)
-}
-
-function extractRelation(node: FilterNode): string[] | undefined {
-  if (node.kind === 'condition') return node.relation
-  for (const child of node.nodes) {
-    const r = extractRelation(child)
-    if (r && r.length > 0) return r
-  }
-  return undefined
+  const relation = node.relation!
+  const chain = resolveChain(relation, ctx)
+  if (!chain) throw missingRelation(relation)
+  const aliases = relationAliases(relation.length, ctx)
+  const predicate = renderRelationStripped(node, bag, aliases[aliases.length - 1]!)
+  return relationExistsChain(chain, aliases, predicate, ctx.baseAlias ?? alias, bag)
 }
 
 function renderTopNode(node: FilterNode, bag: ParamBag, alias: string, ctx: WhereContext): string {
   if (node.kind === 'condition') {
-    if (node.relation && node.relation.length > 0) {
-      return renderRelationCondition(node, bag, alias, ctx)
-    }
+    if (node.relation?.length) return renderRelationCondition(node, bag, alias, ctx)
     return renderNode(node, bag, alias)
   }
-  if (node.relation && node.relation.length > 0) {
-    return renderRelationTree(node, bag, alias, ctx)
-  }
+  if (node.relation?.length) return renderRelationTree(node, bag, alias, ctx)
   if (node.nodes.length === 0) return node.kind === 'and' ? 'TRUE' : 'FALSE'
   const joiner = node.kind === 'and' ? ' AND ' : ' OR '
   return `(${node.nodes.map((n) => renderTopNode(n, bag, alias, ctx)).join(joiner)})`
@@ -262,9 +269,10 @@ export function renderWhere(
   alias: string,
   ctx?: WhereContext
 ): string {
+  const context: WhereContext = { aliasCounter: { n: 0 }, ...ctx }
   const parts: string[] = []
   for (const node of nodes) {
-    parts.push(renderTopNode(node, bag, alias, ctx ?? {}))
+    parts.push(renderTopNode(node, bag, alias, context))
   }
   return parts.length ? parts.join(' AND ') : 'TRUE'
 }

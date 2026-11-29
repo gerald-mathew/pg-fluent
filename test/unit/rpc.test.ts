@@ -38,8 +38,8 @@ describe('planRpc', () => {
 
   it('errors with PGRST203 on ambiguous overloads', async () => {
     const overloads = [
-      fn({ args: [{ name: 'a', type: 'integer', hasDefault: false }] }),
-      fn({ args: [{ name: 'a', type: 'bigint', hasDefault: false }] }),
+      fn({ args: [{ name: 'a', type: 'integer', hasDefault: false, mode: 'in' }] }),
+      fn({ args: [{ name: 'a', type: 'bigint', hasDefault: false, mode: 'in' }] }),
     ]
     const req = request('rpc/f', { method: 'POST', body: JSON.stringify({ a: 1 }) })
     await expect(
@@ -47,9 +47,41 @@ describe('planRpc', () => {
     ).rejects.toMatchObject({ code: 'PGRST203' })
   })
 
+  it('disambiguates positional overloads by argument value types', async () => {
+    const overloads = [
+      fn({ args: [{ name: 'n', type: 'integer', hasDefault: false, mode: 'in' }] }),
+      fn({ args: [{ name: 'payload', type: 'jsonb', hasDefault: false, mode: 'in' }] }),
+    ]
+    const numberReq = request('rpc/f', { method: 'POST', body: '[1]' })
+    const numberPlan = await planRpc(numberReq, {
+      maxRows: 1000,
+      schemaCache: cacheWith(overloads),
+    })
+    expect(numberPlan.text).toContain('"n" := $1')
+    expect(numberPlan.values).toEqual([1])
+
+    const objectReq = request('rpc/f', { method: 'POST', body: '[{"a":1}]' })
+    const objectPlan = await planRpc(objectReq, {
+      maxRows: 1000,
+      schemaCache: cacheWith(overloads),
+    })
+    expect(objectPlan.text).toContain('"payload" := $1::jsonb')
+    expect(objectPlan.values).toEqual(['{"a":1}'])
+  })
+
+  it('binds jsonb[] arguments as JSON text for each element', async () => {
+    const overloads = [
+      fn({ args: [{ name: 'values', type: 'jsonb[]', hasDefault: false, mode: 'in' }] }),
+    ]
+    const req = request('rpc/f', { method: 'POST', body: '[[{"a":1},{"b":2}]]' })
+    const plan = await planRpc(req, { maxRows: 1000, schemaCache: cacheWith(overloads) })
+    expect(plan.text).toContain('"values" := $1::jsonb[]')
+    expect(plan.values).toEqual([['{"a":1}', '{"b":2}']])
+  })
+
   it('binds named arguments for a scalar function', async () => {
     const overloads = [
-      fn({ args: [{ name: 'a', type: 'integer', hasDefault: false }, { name: 'b', type: 'integer', hasDefault: false }] }),
+      fn({ args: [{ name: 'a', type: 'integer', hasDefault: false, mode: 'in' }, { name: 'b', type: 'integer', hasDefault: false, mode: 'in' }] }),
     ]
     const req = request('rpc/f', { method: 'POST', body: JSON.stringify({ a: 1, b: 2 }) })
     const plan = await planRpc(req, { maxRows: 1000, schemaCache: cacheWith(overloads) })
@@ -62,7 +94,7 @@ describe('planRpc', () => {
       fn({
         returnsSet: true,
         returnsRows: true,
-        args: [{ name: 'min_id', type: 'bigint', hasDefault: false }],
+        args: [{ name: 'min_id', type: 'bigint', hasDefault: false, mode: 'in' }],
       }),
     ]
     const req = request('rpc/f?min_id=2&done=eq.true')

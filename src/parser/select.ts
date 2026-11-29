@@ -50,14 +50,63 @@ function readQuoted(s: string, i: number): { value: string; next: number } {
   throw parseError('unterminated quoted identifier')
 }
 
+/**
+ * Backslash escape used by both the select and filter JSON-path parsers:
+ * `\-` means a literal `-`, so `\->` and `\->>` denote JSON *keys* instead of
+ * operators, and `\\` means a literal backslash. Other backslashes stay
+ * literal. Decoded keys are stored verbatim in `ColumnPath.steps[].key`;
+ * `renderColumn` binds them as parameters without further transformation.
+ */
+export function escapedJsonChar(s: string, i: number): { char: string; next: number } | undefined {
+  if (s[i] !== '\\') return undefined
+  const next = s[i + 1]
+  if (next === '-' || next === '\\') return { char: next, next: i + 2 }
+  return undefined
+}
+
+/** True when `input` has a JSON operator outside double quotes and escapes. */
+export function hasJsonPathOperator(input: string): boolean {
+  let quoted = false
+  for (let i = 0; i < input.length; i++) {
+    const escaped = escapedJsonChar(input, i)
+    if (escaped) {
+      i = escaped.next - 1
+      continue
+    }
+    const c = input[i]!
+    if (c === '"') {
+      quoted = !quoted
+      continue
+    }
+    if (quoted) continue
+    if (input.startsWith('->>', i) || input.startsWith('->', i)) return true
+  }
+  return false
+}
+
 const UNQUOTED_STOP = new Set([',', ':', '(', ')', '!', '-', ' '])
+
+function readUnquotedIdent(s: string, i: number): { value: string; next: number } {
+  let j = i
+  let out = ''
+  while (j < s.length) {
+    const escaped = escapedJsonChar(s, j)
+    if (escaped) {
+      out += escaped.char
+      j = escaped.next
+      continue
+    }
+    if (UNQUOTED_STOP.has(s[j]!)) break
+    out += s[j]!
+    j++
+  }
+  if (j === i) throw parseError(`expected identifier near ${JSON.stringify(s.slice(i, i + 20))}`)
+  return { value: out, next: j }
+}
 
 function readIdent(s: string, i: number): { value: string; next: number } {
   if (s[i] === '"') return readQuoted(s, i)
-  let j = i
-  while (j < s.length && !UNQUOTED_STOP.has(s[j]!)) j++
-  if (j === i) throw parseError(`expected identifier near ${JSON.stringify(s.slice(i, i + 20))}`)
-  return { value: s.slice(i, j), next: j }
+  return readUnquotedIdent(s, i)
 }
 
 function readCast(s: string, i: number): { value: string; next: number } {
@@ -69,6 +118,12 @@ function readCast(s: string, i: number): { value: string; next: number } {
     if (/[A-Za-z0-9_.]/.test(c)) {
       out += c
       j++
+    } else if (c === '(') {
+      // Type modifiers such as `numeric(10,2)` and `timestamp(3)`.
+      const modifier = /^\(\d+(?:\s*,\s*\d+)?\)/.exec(s.slice(j))
+      if (!modifier) throw parseError(`invalid cast type modifier near ${JSON.stringify(s.slice(j))}`)
+      out += modifier[0]!.replace(/\s/g, '')
+      j += modifier[0]!.length
     } else if (c === '[' && s[j + 1] === ']') {
       out += '[]'
       j += 2

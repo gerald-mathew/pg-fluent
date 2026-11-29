@@ -18,12 +18,30 @@ describe('Instrument', () => {
     const event = events[0]!
     expect(event.operation).toBe('select')
     expect(event.table).toBe('pf_todos')
+    expect(event.queryText).toBe('select 1')
     expect(event.rowCount).toBe(3)
     expect(event.route).toBe('primary')
     expect(event.connection).toBe('default')
     expect(event.retried).toBe(false)
     expect(event.params).toBeUndefined()
     expect(typeof event.durationMs).toBe('number')
+  })
+
+  it('emits queryText even when logParams is disabled', async () => {
+    const { events, onQuery } = capture()
+    const instrument = new Instrument({ onQuery })
+    await instrument.run(
+      {
+        operation: 'select',
+        schema: 'public',
+        table: 't',
+        queryText: 'select id from t where id = $1',
+        params: [7],
+      },
+      async () => ({ rows: [], rowCount: 0 })
+    )
+    expect(events[0]!.queryText).toBe('select id from t where id = $1')
+    expect(events[0]!.params).toBeUndefined()
   })
 
   it('flags retried calls', async () => {

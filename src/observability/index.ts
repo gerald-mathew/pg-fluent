@@ -7,6 +7,7 @@ export interface QueryEvent {
   operation: QueryOperation
   schema: string
   table: string
+  queryText: string
   durationMs: number
   rowCount: number | null
   error?: unknown
@@ -50,19 +51,20 @@ interface SpanLike {
   setAttribute(key: string, value: string | number): void
   setStatus(status: { code: number; message?: string }): void
   recordException(error: unknown): void
-  end(): void
+  end(): void | Promise<void>
 }
 
 const OTEL_SPAN_STATUS_ERROR = 2
 
 function redactParams(params: unknown, columns: string[] | undefined): unknown {
   if (!columns || columns.length === 0) return params
+  const redactedColumns = new Set(columns)
   const redact = (value: unknown): unknown => {
     if (Array.isArray(value)) return value.map(redact)
     if (value && typeof value === 'object') {
       const out: Record<string, unknown> = {}
       for (const [key, val] of Object.entries(value)) {
-        out[key] = columns.includes(key) ? '[REDACTED]' : redact(val)
+        out[key] = redactedColumns.has(key) ? '[REDACTED]' : redact(val)
       }
       return out
     }
@@ -92,7 +94,7 @@ export class Instrument {
     try {
       const result = await fn()
       const durationMs = performance.now() - started
-      span?.end()
+      await span?.end()
       const rowCount = info.count ? info.count(result) : result.rowCount
       this.emit(info, durationMs, rowCount, undefined, (result as { attempts?: number }).attempts ?? 1)
       return result
@@ -101,7 +103,7 @@ export class Instrument {
       if (span) {
         span.recordException(err)
         span.setStatus({ code: OTEL_SPAN_STATUS_ERROR, message: errorMessage(err) })
-        span.end()
+        await span.end()
       }
       this.emit(info, durationMs, null, err, (err as { attempts?: number }).attempts ?? 1)
       throw err
@@ -120,6 +122,7 @@ export class Instrument {
       operation: info.operation,
       schema: info.schema,
       table: info.table,
+      queryText: info.queryText,
       durationMs,
       rowCount,
       connection: this.options.connection ?? 'default',
@@ -137,6 +140,7 @@ export class Instrument {
       operation: info.operation,
       schema: info.schema,
       table: info.table,
+      queryText: info.queryText,
       durationMs: Math.round(durationMs),
       rowCount,
       connection: this.options.connection ?? 'default',

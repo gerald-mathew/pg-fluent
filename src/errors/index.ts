@@ -1,5 +1,5 @@
 import { statusFromSqlState, PGFLUENT_STATUS } from './status-map.js'
-import { redactSecrets } from './redact.js'
+import { redactObject, redactSecrets } from './redact.js'
 
 export type PgFluentErrorCode =
   | 'PGFLUENT_INVALID_QUERY'
@@ -24,6 +24,12 @@ export type ErrorKind =
   | 'timeout'
   | 'aborted'
   | 'internal'
+  | 'method'
+  | 'accept'
+  | 'range'
+  | 'notfound'
+  | 'multiple'
+  | 'unauthorized'
 
 const KIND_BY_CODE: Readonly<Record<string, ErrorKind>> = {
   PGFLUENT_INVALID_QUERY: 'validation',
@@ -35,6 +41,23 @@ const KIND_BY_CODE: Readonly<Record<string, ErrorKind>> = {
   PGFLUENT_POOL_EXHAUSTED: 'connection',
   PGFLUENT_CLOSED: 'internal',
   PGFLUENT_INTERNAL: 'internal',
+}
+
+/**
+ * Serialize an error field without leaking credentials from nested raw
+ * objects. Strings keep their existing redaction; objects/arrays are
+ * recursively redacted before being stringified.
+ */
+function redactErrorField(value: unknown): string {
+  if (value === null || value === undefined) return ''
+  if (typeof value === 'string') return redactSecrets(value)
+  const safe = redactObject(value)
+  if (typeof safe === 'string') return safe
+  try {
+    return redactSecrets(JSON.stringify(safe) ?? '')
+  } catch {
+    return ''
+  }
 }
 
 /**
@@ -59,13 +82,18 @@ export class PgFluentError extends Error {
     this.code = code
     this.kind = KIND_BY_CODE[code] ?? 'internal'
     this.status = PGFLUENT_STATUS[code] ?? 500
-    this.details = options.details ?? ''
-    this.hint = options.hint ?? ''
-    if (options.cause !== undefined) this.cause = options.cause
+    this.details = redactErrorField(options.details)
+    this.hint = redactErrorField(options.hint)
+    if (options.cause !== undefined) this.cause = redactObject(options.cause)
   }
 
   toJSON(): { message: string; details: string; hint: string; code: string } {
-    return { message: this.message, details: this.details, hint: this.hint, code: this.code }
+    return {
+      message: redactErrorField(this.message),
+      details: redactErrorField(this.details),
+      hint: redactErrorField(this.hint),
+      code: this.code,
+    }
   }
 }
 
@@ -94,14 +122,19 @@ export class PostgrestRequestError extends Error implements ClassifiedError {
     super(message)
     this.name = 'PostgrestRequestError'
     this.code = code
-    this.kind = code === 'PGRST100' ? 'parse' : 'validation'
+    this.kind = classifyPgrstKind(code)
     this.status = statusFromSqlState(code)
-    this.details = parts.details ?? ''
-    this.hint = parts.hint ?? ''
+    this.details = redactErrorField(parts.details)
+    this.hint = redactErrorField(parts.hint)
   }
 
   toJSON(): PostgrestErrorShape {
-    return { message: this.message, details: this.details, hint: this.hint, code: this.code }
+    return {
+      message: redactErrorField(this.message),
+      details: redactErrorField(this.details),
+      hint: redactErrorField(this.hint),
+      code: this.code,
+    }
   }
 }
 
@@ -112,6 +145,20 @@ export function pgrstError(
   parts: { details?: string | null; hint?: string | null } = {}
 ): PostgrestRequestError {
   return new PostgrestRequestError(code, message, parts)
+}
+
+/** Classify PostgREST error code into an error kind. */
+function classifyPgrstKind(code: string): ErrorKind {
+  if (code === 'PGRST100') return 'parse'
+  if (code === 'PGRST101' || code === 'PGRST105' || code === 'PGRST117') return 'method'
+  if (code === 'PGRST106' || code === 'PGRST107' || code === 'PGRST116') return 'accept'
+  if (code === 'PGRST102' || code === 'PGRST108' || code === 'PGRST114' || code === 'PGRST115' || code === 'PGRST118' || code === 'PGRST120' || code === 'PGRST122' || code === 'PGRST123' || code === 'PGRST124' || code === 'PGRST127' || code === 'PGRST128' || code === 'PGRST200' || code === 'PGRST204') return 'validation'
+  if (code === 'PGRST103') return 'range'
+  if (code === 'PGRST125' || code === 'PGRST126' || code === 'PGRST202' || code === 'PGRST205') return 'notfound'
+  if (code === 'PGRST201' || code === 'PGRST203') return 'multiple'
+  if (code === 'PGRST301' || code === 'PGRST302' || code === 'PGRST303') return 'unauthorized'
+  if (code === 'PGRST111' || code === 'PGRST112' || code === 'PGRST121' || code === 'PGRST300' || code === 'PGRSTX00') return 'internal'
+  return 'validation'
 }
 
 /** Shape of the errors returned by the `pg` driver. */
@@ -130,22 +177,28 @@ export interface PgDatabaseError {
  * SQLSTATE, `details`/`hint` map to PostgreSQL's detail/hint, and the HTTP
  * status comes from the status map in `status-map.ts`.
  */
+/**
+ * SQLSTATE codes that indicate a timeout.
+ * Includes statement_timeout (57014), lock_timeout (57015), and config limits (53400).
+ */
+const TIMEOUT_SQLSTATES = new Set(['57014', '57015', '53400'])
+
 export function databaseError(err: PgDatabaseError): ClassifiedError {
   return {
-    message: redactSecrets(err.message ?? ''),
-    details: redactSecrets(err.detail ?? ''),
-    hint: redactSecrets(err.hint ?? ''),
+    message: redactErrorField(err.message),
+    details: redactErrorField(err.detail),
+    hint: redactErrorField(err.hint),
     code: err.code ?? '',
-    kind: err.code === '57014' ? 'timeout' : 'database',
+    kind: err.code && TIMEOUT_SQLSTATES.has(err.code) ? 'timeout' : 'database',
     status: statusFromSqlState(err.code),
   }
 }
 
 export function fromPgFluentError(err: PgFluentError): ClassifiedError {
   return {
-    message: redactSecrets(err.message),
-    details: redactSecrets(err.details),
-    hint: redactSecrets(err.hint),
+    message: redactErrorField(err.message),
+    details: redactErrorField(err.details),
+    hint: redactErrorField(err.hint),
     code: err.code,
     kind: err.kind,
     status: err.status,
@@ -153,4 +206,4 @@ export function fromPgFluentError(err: PgFluentError): ClassifiedError {
 }
 
 export { statusFromSqlState } from './status-map.js'
-export { redactSecrets, redactConnectionString } from './redact.js'
+export { redactSecrets, redactConnectionString, redactObject } from './redact.js'

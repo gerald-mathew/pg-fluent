@@ -22,6 +22,8 @@ export interface BuildContext {
   counter: { n: number }
   /** Path of embed aliases from the base table to the current level. */
   path: string[]
+  /** LATERAL joins introduced by spread embeds at this level. */
+  lateralJoins?: string[]
 }
 
 function noRelationship(base: string, relation: string, hint?: string): PostgrestRequestError {
@@ -39,9 +41,28 @@ function ambiguousRelationship(base: string, relation: string): PostgrestRequest
   )
 }
 
-function matchesDirectHint(fk: ForeignKeyInfo, hint: string | undefined): boolean {
-  if (hint === undefined) return true
-  return fk.constraint === hint || fk.columns.includes(hint) || fk.referencedColumns.includes(hint)
+function hintPriority(fk: ForeignKeyInfo, hint: string | undefined): number {
+  if (hint === undefined) return 3
+  if (fk.constraint === hint) return 3
+  if (fk.columns.includes(hint)) return 2
+  if (fk.referencedColumns.includes(hint)) return 1
+  return 0
+}
+
+/** Hints that select one side of a self-referencing relationship. */
+function cardinalityHint(hint: string | undefined): 'to-one' | 'to-many' | undefined {
+  switch (hint?.toLowerCase()) {
+    case 'm2o':
+    case 'many-to-one':
+    case 'to-one':
+      return 'to-one'
+    case 'o2m':
+    case 'one-to-many':
+    case 'to-many':
+      return 'to-many'
+    default:
+      return undefined
+  }
 }
 
 async function findJunctions(
@@ -84,41 +105,85 @@ async function resolveEmbed(
 ): Promise<void> {
   const fks = await cache.getForeignKeys(base.schema, base.name)
   const target = item.relation
-  const candidates: NonNullable<EmbedItem['relationship']>[] = []
+  const cardinality = cardinalityHint(item.hint)
+  const fkHint = cardinality ? undefined : item.hint
+  const selfReference = target === base.name
+  const candidates: Array<{
+    rel: NonNullable<EmbedItem['relationship']>
+    priority: number
+    fk: ForeignKeyInfo
+    direction: 'to-one' | 'to-many'
+  }> = []
 
+  // A cardinality hint disambiguates self-references by join direction:
+  // `m2o`/`to-one` follows an outgoing FK, `o2m`/`to-many` an incoming one.
+  const allowOutgoing = cardinality !== 'to-many'
+  const allowIncoming = cardinality !== 'to-one'
   for (const fk of fks) {
     const outgoing = fk.sourceSchema === base.schema && fk.sourceTable === base.name
     const incoming = fk.referencedSchema === base.schema && fk.referencedTable === base.name
-    if (outgoing && fk.referencedTable === target && matchesDirectHint(fk, item.hint)) {
+    const priority = hintPriority(fk, fkHint)
+    if (allowOutgoing && outgoing && fk.referencedTable === target && priority > 0) {
       candidates.push({
-        kind: 'to-one',
-        table: { schema: fk.referencedSchema, name: fk.referencedTable },
-        baseColumns: fk.columns,
-        relationColumns: fk.referencedColumns,
+        rel: {
+          kind: 'to-one',
+          table: { schema: fk.referencedSchema, name: fk.referencedTable },
+          baseColumns: fk.columns,
+          relationColumns: fk.referencedColumns,
+        },
+        priority,
+        fk,
+        direction: 'to-one',
       })
-    } else if (incoming && fk.sourceTable === target && matchesDirectHint(fk, item.hint)) {
+    }
+    if (allowIncoming && incoming && fk.sourceTable === target && priority > 0) {
       candidates.push({
-        kind: 'to-many',
-        table: { schema: fk.sourceSchema, name: fk.sourceTable },
-        baseColumns: fk.referencedColumns,
-        relationColumns: fk.columns,
+        rel: {
+          kind: 'to-many',
+          table: { schema: fk.sourceSchema, name: fk.sourceTable },
+          baseColumns: fk.referencedColumns,
+          relationColumns: fk.columns,
+        },
+        priority,
+        fk,
+        direction: 'to-many',
       })
+    }
+  }
+
+  // Prefer exact constraint name, then source column, then referenced column.
+  if (fkHint && candidates.length > 1) {
+    const best = Math.max(...candidates.map((c) => c.priority))
+    const bestMatches = candidates.filter((c) => c.priority === best)
+    if (bestMatches.length > 0) candidates.splice(0, candidates.length, ...bestMatches)
+  }
+
+  // A table-named self-reference has two valid directions. Without an explicit
+  // cardinality hint it means "children" (to-many); a source-column hint still
+  // selects the owning side (to-one), matching PostgREST's `!column` syntax.
+  if (selfReference && cardinality === undefined && candidates.length > 1) {
+    const sourceColumnHint =
+      fkHint !== undefined && candidates.some((c) => c.fk.columns.includes(fkHint))
+    const preferred = sourceColumnHint ? 'to-one' : 'to-many'
+    const preferredCandidates = candidates.filter((c) => c.direction === preferred)
+    if (preferredCandidates.length > 0) {
+      candidates.splice(0, candidates.length, ...preferredCandidates)
     }
   }
 
   let chosen: NonNullable<EmbedItem['relationship']> | undefined
   if (candidates.length === 1) {
-    chosen = candidates[0]
+    chosen = candidates[0]!.rel
   } else if (candidates.length === 0) {
     const junctions = await findJunctions(base, target, fks, (s, t) =>
       cache.getForeignKeys(s, t)
     )
-    const filtered = item.hint
+    const filtered = fkHint
       ? junctions.filter(
           (j) =>
-            j.junction.name === item.hint ||
-            j.link.constraint === item.hint ||
-            j.target.constraint === item.hint
+            j.junction.name === fkHint ||
+            j.link.constraint === fkHint ||
+            j.target.constraint === fkHint
         )
       : junctions
     if (filtered.length === 1) {
@@ -167,6 +232,53 @@ function relationPathKey(relation: string[]): string {
   return relation.join('.')
 }
 
+/** Equality conditions joining `baseColumns` of one side to `otherColumns` of another. */
+function joinColumns(
+  baseAlias: string,
+  baseColumns: string[],
+  otherAlias: string,
+  otherColumns: string[]
+): string[] {
+  if (baseColumns.length !== otherColumns.length) {
+    throw new PgFluentError(
+      'PGFLUENT_INVALID_QUERY',
+      `Mismatched relationship columns: ${baseColumns.length} vs ${otherColumns.length}`
+    )
+  }
+  return baseColumns.map(
+    (col, i) => `${baseAlias}.${quoteIdent(col)} = ${otherAlias}.${quoteIdent(otherColumns[i]!)}`
+  )
+}
+
+/** Walk a dotted relation path and resolve each hop against the schema cache. */
+async function resolveRelationshipChain(
+  base: { schema: string; name: string },
+  segments: string[],
+  cache: SchemaCache,
+  requireToOne: boolean
+): Promise<ResolvedRelationship[]> {
+  const chain: ResolvedRelationship[] = []
+  let current = base
+  for (const segment of segments) {
+    const item: EmbedItem = {
+      kind: 'embed',
+      alias: segment,
+      relation: segment,
+      columns: [],
+      inner: false,
+      spread: false,
+    }
+    await resolveEmbed(current, item, cache)
+    const rel = item.relationship!
+    if (requireToOne && rel.kind !== 'to-one') {
+      throw ambiguousRelationship(current.name, segment)
+    }
+    chain.push(rel)
+    current = rel.table
+  }
+  return chain
+}
+
 /**
  * Resolve to-one relationships used by related-table ordering
  * (`order=address.city.asc`). Relationships are resolved even when the embed
@@ -184,33 +296,16 @@ export async function resolveOrderRelationships(
     if (!term.relation || term.relation.length === 0) continue
     const key = relationPathKey(term.relation)
     if (req.orderRelationships.has(key)) continue
-    const chain: ResolvedRelationship[] = []
-    let current = base
-    for (const segment of term.relation) {
-      const item: EmbedItem = {
-        kind: 'embed',
-        alias: segment,
-        relation: segment,
-        columns: [],
-        inner: false,
-        spread: false,
-      }
-      await resolveEmbed(current, item, cache)
-      const rel = item.relationship!
-      if (rel.kind !== 'to-one') {
-        throw ambiguousRelationship(current.name, segment)
-      }
-      chain.push(rel)
-      current = rel.table
-    }
-    req.orderRelationships.set(key, chain)
+    req.orderRelationships.set(key, await resolveRelationshipChain(base, term.relation, cache, true))
   }
 }
 
 /**
- * Resolve relationships referenced by top-level `or`/`and` logical filters
- * whose conditions carry a dotted relation prefix (`or=(posts.title.eq.x)`).
- * Stored on the request keyed by the first relation segment.
+ * Resolve relationships referenced by relation-prefixed filters, including
+ * logical trees (`or=(posts.title.eq.x)`, `posts.comments.body=eq.y`). Both
+ * to-one and to-many hops are allowed because filters compile to `EXISTS`.
+ * Chains are keyed by the full dotted path; the first hop is also kept in
+ * `filterRelationships` for compatibility.
  */
 export async function resolveFilterRelationships(
   req: ParsedRequest,
@@ -219,26 +314,27 @@ export async function resolveFilterRelationships(
   if (req.resource.kind !== 'table') return
   const base = { schema: req.schema, name: req.resource.name }
   if (req.filterRelationships === undefined) req.filterRelationships = new Map()
-  const pending = new Set<string>()
+  if (req.filterRelationshipChains === undefined) req.filterRelationshipChains = new Map()
+  const pending = new Map<string, string[]>()
+  const add = (relation: string[] | undefined): void => {
+    if (!relation || relation.length === 0) return
+    pending.set(relationPathKey(relation), relation)
+  }
   const collect = (node: FilterNode): void => {
-    if (node.kind === 'condition') {
-      if (node.relation && node.relation.length > 0) pending.add(node.relation[0]!)
-      return
-    }
+    add(node.relation)
+    if (node.kind === 'condition') return
     for (const child of node.nodes) collect(child)
   }
   for (const node of req.filters) collect(node)
-  for (const segment of pending) {
-    const item: EmbedItem = {
-      kind: 'embed',
-      alias: segment,
-      relation: segment,
-      columns: [],
-      inner: false,
-      spread: false,
+  for (const e of req.embedded) {
+    if (e.kind === 'filter' || e.kind === 'or' || e.kind === 'and') add(e.path)
+  }
+  for (const [key, relation] of pending) {
+    const chain = await resolveRelationshipChain(base, relation, cache, false)
+    req.filterRelationshipChains.set(key, chain)
+    if (!req.filterRelationships.has(relation[0]!)) {
+      req.filterRelationships.set(relation[0]!, chain[0]!)
     }
-    await resolveEmbed(base, item, cache)
-    req.filterRelationships!.set(segment, item.relationship!)
   }
 }
 
@@ -290,22 +386,23 @@ function buildEmbedSource(
   let fromExpr: string
   if (rel.junction) {
     const junctionAlias = quoteIdent(`pgfl_j${++ctx.counter.n}`)
+    // A junction FK may be composite: match every column pair, not just the first.
+    const targetJoin = joinColumns(
+      alias,
+      rel.junction.relationColumns,
+      junctionAlias,
+      rel.junction.junctionRelationColumns
+    )
     fromExpr =
       `${quoteQualified(rel.junction.schema, rel.junction.name)} AS ${junctionAlias} ` +
       `JOIN ${quoteQualified(rel.table.schema, rel.table.name)} AS ${alias} ON ` +
-      `${alias}.${quoteIdent(rel.junction.relationColumns[0]!)} = ${junctionAlias}.${quoteIdent(rel.junction.junctionRelationColumns[0]!)}`
-    for (let i = 0; i < rel.baseColumns.length; i++) {
-      conditions.push(
-        `${parentAlias}.${quoteIdent(rel.baseColumns[i]!)} = ${junctionAlias}.${quoteIdent(rel.junction.junctionBaseColumns[i]!)}`
-      )
-    }
+      targetJoin.join(' AND ')
+    conditions.push(
+      ...joinColumns(parentAlias, rel.baseColumns, junctionAlias, rel.junction.junctionBaseColumns)
+    )
   } else {
     fromExpr = `${quoteQualified(rel.table.schema, rel.table.name)} AS ${alias}`
-    for (let i = 0; i < rel.baseColumns.length; i++) {
-      conditions.push(
-        `${parentAlias}.${quoteIdent(rel.baseColumns[i]!)} = ${alias}.${quoteIdent(rel.relationColumns[i]!)}`
-      )
-    }
+    conditions.push(...joinColumns(parentAlias, rel.baseColumns, alias, rel.relationColumns))
   }
   const filter = renderEmbedFilter(embeddedFor(ctx.req, ctx.path), alias, ctx.bag)
   if (filter !== '' && filter !== 'TRUE') conditions.push(filter)
@@ -320,7 +417,9 @@ function buildEmbedExpr(item: EmbedItem, parentAlias: string, ctx: BuildContext)
   const childCtx: BuildContext = { ...ctx, path: [...ctx.path, item.alias] }
   const { fromExpr, condition } = buildEmbedSource(item, parentAlias, alias, childCtx)
   const nested = collectInnerConditions(item.columns, alias, childCtx)
-  const parts = buildLevelProjection(item.columns, alias, childCtx)
+  const spreadJoins: string[] = []
+  const parts = buildLevelProjection(item.columns, alias, { ...childCtx, lateralJoins: spreadJoins })
+  const fromWithJoins = fromExpr + (spreadJoins.length ? `\n      ${spreadJoins.join('\n      ')}` : '')
   const entries = embeddedFor(childCtx.req, childCtx.path)
   const order = renderOrderClause(entries, alias, childCtx.bag)
   const limit = modifierNumber(entries, 'limit')
@@ -330,14 +429,14 @@ function buildEmbedExpr(item: EmbedItem, parentAlias: string, ctx: BuildContext)
   const subAlias = quoteIdent('pgfl_x')
 
   if (item.relationship.kind === 'to-one') {
-    let sub = `SELECT ${parts.join(', ')}\n      FROM ${fromExpr}`
+    let sub = `SELECT ${parts.join(', ')}\n      FROM ${fromWithJoins}`
     if (where) sub += `\n      WHERE ${where}`
     sub += limit !== undefined ? `\n      LIMIT ${limit}` : '\n      LIMIT 1'
     if (offset !== undefined) sub += `\n      OFFSET ${offset}`
     return `(SELECT to_json(${subAlias}) FROM (\n      ${sub}\n    ) AS ${subAlias}) AS ${quoteIdent(item.alias)}`
   }
 
-  let sub = `SELECT ${parts.join(', ')}\n      FROM ${fromExpr}`
+  let sub = `SELECT ${parts.join(', ')}\n      FROM ${fromWithJoins}`
   if (where) sub += `\n      WHERE ${where}`
   sub += order
   const effectiveLimit = limit === undefined ? ctx.maxRows : Math.min(limit, ctx.maxRows)
@@ -350,9 +449,10 @@ function buildEmbedExpr(item: EmbedItem, parentAlias: string, ctx: BuildContext)
 }
 
 /**
- * Render a spread embed (`...rel(cols)`) as one scalar subquery per column,
- * merged into the parent object at the top level. Only to-one relationships
- * can be spread; nested embeds inside a spread are not yet supported.
+ * Render a spread embed (`...rel(cols)`) as a single `LEFT JOIN LATERAL` that
+ * produces all spread columns in one scan, merged into the parent object at
+ * the top level. Only to-one relationships can be spread; nested embeds inside
+ * a spread are not yet supported.
  */
 function buildSpreadExpr(item: EmbedItem, parentAlias: string, ctx: BuildContext): string[] {
   if (!item.relationship) {
@@ -369,12 +469,11 @@ function buildSpreadExpr(item: EmbedItem, parentAlias: string, ctx: BuildContext
   }
   const alias = quoteIdent(`pgfl_s${++ctx.counter.n}`)
   const childCtx: BuildContext = { ...ctx, path: [...ctx.path, item.alias] }
+  // `buildEmbedSource` already applies the embedded filters for this path.
   const { fromExpr, condition } = buildEmbedSource(item, parentAlias, alias, childCtx)
-  const entries = embeddedFor(childCtx.req, childCtx.path)
-  const filter = renderEmbedFilter(entries, alias, childCtx.bag)
-  const where = [condition, ...(filter && filter !== 'TRUE' ? [filter] : [])].join(' AND ')
 
-  const parts: string[] = []
+  const keys: string[] = []
+  const projected: string[] = []
   for (const col of item.columns) {
     if (col.kind === 'embed') {
       throw new PgFluentError(
@@ -394,13 +493,25 @@ function buildSpreadExpr(item: EmbedItem, parentAlias: string, ctx: BuildContext
         `'...${item.relation}(*)' is not supported; list the columns to spread explicitly`
       )
     }
-    const key = itemOutputKey(col)!
-    const expr = formatSelectExpr(alias, col.path.base, col.path.steps, col.cast, childCtx.bag)
-    parts.push(
-      `(SELECT ${expr}\n      FROM ${fromExpr}\n      WHERE ${where}\n      LIMIT 1) AS ${quoteIdent(key)}`
+    const key = quoteIdent(itemOutputKey(col)!)
+    keys.push(key)
+    projected.push(`${formatSelectExpr(alias, col.path.base, col.path.steps, col.cast, childCtx.bag)} AS ${key}`)
+  }
+  if (keys.length === 0) return []
+
+  // One lateral subquery per spread (instead of one correlated subquery per
+  // column) avoids re-scanning the related table for every spread column.
+  const join =
+    `LEFT JOIN LATERAL (SELECT ${projected.join(', ')}\n` +
+    `      FROM ${fromExpr}\n      WHERE ${condition}\n      LIMIT 1) AS ${alias} ON TRUE`
+  if (ctx.lateralJoins) ctx.lateralJoins.push(join)
+  else {
+    // Preserve stand-alone behaviour when no join accumulator is supplied.
+    return keys.map(
+      (key) => `(SELECT ${alias}.${key}\n      FROM ${fromExpr}\n      WHERE ${condition}\n      LIMIT 1) AS ${key}`
     )
   }
-  return parts
+  return keys.map((key) => `${alias}.${key} AS ${key}`)
 }
 
 /** Build select-list expressions for a level, including correlated embed subqueries. */
@@ -450,7 +561,9 @@ export function collectInnerConditions(
     const alias = quoteIdent(`pgfl_i${++ctx.counter.n}`)
     const childCtx: BuildContext = { ...ctx, path: [...ctx.path, item.alias] }
     const { fromExpr, condition } = buildEmbedSource(item, parentAlias, alias, childCtx)
-    conds.push(`EXISTS (SELECT 1 FROM ${fromExpr}${condition ? `\n      WHERE ${condition}` : ''})`)
+    const nested = collectInnerConditions(item.columns, alias, childCtx)
+    const where = [condition, ...nested].filter((c) => c !== '' && c !== 'TRUE').join(' AND ')
+    conds.push(`EXISTS (SELECT 1 FROM ${fromExpr}${where ? `\n      WHERE ${where}` : ''})`)
   }
   return conds
 }

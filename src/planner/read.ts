@@ -16,7 +16,7 @@ export interface ReadPlan {
   effectiveOffset: number
   effectiveLimit?: number
   count?: 'exact' | 'planned' | 'estimated'
-  /** Exact count statement. For `estimated`, bounded to `maxRows + 1`. */
+  /** Exact count statement. For `estimated`, bounded to `maxRows + 1` (1001 when unbounded). */
   countText?: string
   countValues?: unknown[]
   /** `SELECT 1 ...` base used to obtain the planner's row estimate. */
@@ -27,6 +27,12 @@ export interface ReadPlan {
 
 export interface ReadOptions {
   maxRows: number
+  /**
+   * Base-table column names, used to build a complete GROUP BY when `*` is
+   * selected together with aggregates. Supplied by the adapter from the
+   * schema cache when available.
+   */
+  tableColumns?: string[]
 }
 
 function notImplemented(message: string): PgFluentError {
@@ -107,13 +113,22 @@ function buildInner(
 ): ReadInner {
   const bag = new ParamBag()
   if (preValues) for (const value of preValues) bag.add(value)
-  const ctx: BuildContext = { req, bag, maxRows: options.maxRows, counter: { n: 0 }, path: [] }
+  const spreadJoins: string[] = []
+  const ctx: BuildContext = {
+    req,
+    bag,
+    maxRows: options.maxRows,
+    counter: { n: 0 },
+    path: [],
+    lateralJoins: spreadJoins,
+  }
 
   const inline = canInline(req)
   const whereAlias = inline ? BASE : SRC
   const where = renderWhere(req.filters, bag, whereAlias, {
     baseAlias: whereAlias,
     resolveRel: (relation) => req.filterRelationships?.get(relation),
+    resolveChain: (relation) => req.filterRelationshipChains?.get(relation.join('.')),
   })
   const innerConds = inline ? [] : collectInnerConditions(req.select, SRC, ctx)
   const cteWhere = innerConds.length > 0 ? `${where} AND ${innerConds.join(' AND ')}` : where
@@ -121,19 +136,25 @@ function buildInner(
   const selectParts = buildLevelProjection(req.select, BASE, ctx)
   const aggregates = req.select.filter((i) => i.kind === 'aggregate')
   const hasStar = req.select.some((i) => i.kind === 'star')
-  if (aggregates.length > 0 && hasStar) {
-    throw notImplemented('Aggregates combined with "*" are not supported yet')
+  const groupParts: string[] = []
+  if (aggregates.length > 0) {
+    if (hasStar) {
+      // PostgreSQL requires every non-aggregated column in GROUP BY. The
+      // adapter resolves the table's columns from the schema cache for this
+      // case; without them we cannot safely expand `*`.
+      if (!options.tableColumns?.length) {
+        throw notImplemented('Aggregates combined with "*" require table column information')
+      }
+      for (const column of options.tableColumns) {
+        groupParts.push(formatSelectExpr(BASE, column, [], undefined, bag))
+      }
+    } else {
+      for (const item of req.select) {
+        if (item.kind !== 'column') continue
+        groupParts.push(formatSelectExpr(BASE, item.path.base, item.path.steps, undefined, bag))
+      }
+    }
   }
-  const groupParts = aggregates.length
-    ? req.select
-        .filter((i) => i.kind === 'column')
-        .map((i) =>
-          i.kind === 'column'
-            ? formatSelectExpr(BASE, i.path.base, i.path.steps, undefined, bag)
-            : ''
-        )
-        .filter((s) => s !== '')
-    : []
 
   const joinedPaths = new Map<string, { joins: string; lastAlias: string }>()
   const orderParts = req.order.map((term) => {
@@ -160,6 +181,9 @@ function buildInner(
   })
   let joins = ''
   for (const { joins: j } of joinedPaths.values()) joins += j
+  // Spread embeds contribute one LATERAL join per relation, shared by all of
+  // that relation's columns (rather than one subquery per column).
+  joins += spreadJoins.join('')
 
   const requestedLimit = req.limit
   const effectiveLimit =
@@ -229,6 +253,7 @@ function buildCountWhere(
   const where = renderWhere(req.filters, bag, SRC, {
     baseAlias: SRC,
     resolveRel: (relation) => req.filterRelationships?.get(relation),
+    resolveChain: (relation) => req.filterRelationshipChains?.get(relation.join('.')),
   })
   const innerConds = collectInnerConditions(req.select, SRC, ctx)
   return {
@@ -285,10 +310,8 @@ export function planSelectCore(
     countPlanText = `SELECT 1 FROM ${tableName} AS ${SRC} WHERE ${where}`
 
     if (req.count === 'estimated') {
-      countText =
-        options.maxRows === Infinity
-          ? `SELECT count(*)::text FROM ${tableName} AS ${SRC} WHERE ${where}`
-          : `SELECT count(*)::text FROM (${countPlanText} LIMIT ${Math.trunc(options.maxRows) + 1}) AS "pgfl_est"`
+      const bound = options.maxRows === Infinity ? 1001 : Math.trunc(options.maxRows) + 1
+      countText = `SELECT count(*)::text FROM (${countPlanText} LIMIT ${bound}) AS "pgfl_est"`
     }
   }
 

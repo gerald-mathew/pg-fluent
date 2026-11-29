@@ -22,38 +22,91 @@ interface CopyStream {
   readonly writableEnded: boolean
   write(chunk: string | Buffer): boolean
   end(chunk?: string | Buffer): void
-  once(event: 'finish' | 'drain', listener: () => void): this
+  once(event: 'finish' | 'drain' | 'close', listener: () => void): this
   once(event: 'error', listener: (err: Error) => void): this
   on(event: 'error', listener: (err: Error) => void): this
+  off?(event: string, listener: (...args: unknown[]) => void): this
 }
 
-function escapeCsvField(value: string): string {
-  if (/["\n\r,]/.test(value)) {
-    return `"${value.replace(/"/g, '""')}"`
+export function escapeCsvField(value: string): string {
+  // Strip control characters that would corrupt RFC 4180 records, and neutralise
+  // spreadsheet formula prefixes without altering numeric negative values.
+  const clean = value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
+  const safe = /^[=+@]/.test(clean) ? `'${clean}` : clean
+  if (/["\n\r,]/.test(safe)) {
+    return `"${safe.replace(/"/g, '""')}"`
   }
-  return value
+  return safe
 }
 
-function escapeTextField(value: string): string {
-  return value.replace(/\\/g, '\\\\').replace(/\t/g, '\\t').replace(/\n/g, '\\n').replace(/\r/g, '\\r')
+export function escapeTextField(value: string): string {
+  return value
+    .replace(/\\/g, '\\\\')
+    .replace(/\0/g, '\\0')
+    .replace(/\t/g, '\\t')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
 }
 
 /** Render a COPY option value (e.g. a delimiter) as a safe SQL string literal. */
-function sqlStringLiteral(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`
+export function sqlStringLiteral(value: string): string {
+  return `'${value.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
 }
 
-function renderValue(value: unknown): string {
+export function renderValue(value: unknown): string {
   if (value === null || value === undefined) return ''
   if (typeof value === 'bigint') return value.toString()
   if (typeof value === 'boolean') return value ? 'true' : 'false'
   if (typeof value === 'number' || typeof value === 'string') return String(value)
   if (value instanceof Date) return value.toISOString()
-  if (typeof value === 'object') return JSON.stringify(value)
+  if (typeof value === 'object') {
+    try {
+      return JSON.stringify(value)
+    } catch {
+      throw new PgFluentError(
+        'PGFLUENT_INVALID_QUERY',
+        'COPY cannot encode circular object values'
+      )
+    }
+  }
+  if (typeof value === 'symbol' || typeof value === 'function') {
+    throw new PgFluentError(
+      'PGFLUENT_INVALID_QUERY',
+      `COPY cannot encode ${typeof value} values`
+    )
+  }
   return String(value)
 }
 
-function encodeRows(
+/** Parse a possibly schema-qualified table name without breaking quoted dots. */
+export function quotedTableName(table: string): string {
+  const parts: string[] = []
+  let current = ''
+  let quoted = false
+  for (let i = 0; i < table.length; i++) {
+    const c = table[i]!
+    if (c === '"') {
+      quoted = !quoted
+      current += c
+    } else if (c === '.' && !quoted) {
+      parts.push(current)
+      current = ''
+    } else {
+      current += c
+    }
+  }
+  parts.push(current)
+  if (quoted || parts.length > 2 || parts.some((p) => p === '')) {
+    throw new PgFluentError('PGFLUENT_INVALID_QUERY', `Invalid COPY table name: ${table}`)
+  }
+  return parts
+    .map((p) =>
+      p.startsWith('"') && p.endsWith('"') && p.length >= 2 ? p : quoteIdent(p)
+    )
+    .join('.')
+}
+
+export function encodeRows(
   rows: readonly Record<string, unknown>[],
   columns: string[],
   format: 'csv' | 'text',
@@ -65,6 +118,12 @@ function encodeRows(
   const nullLiteral = format === 'csv' ? '' : '\\N'
   return rows.map((row) => {
     const fields = columns.map((col) => {
+      if (!Object.prototype.hasOwnProperty.call(row, col)) {
+        throw new PgFluentError(
+          'PGFLUENT_INVALID_QUERY',
+          `COPY row is missing column '${col}'`
+        )
+      }
       const raw = (row as Record<string, unknown>)[col]
       if (raw === null || raw === undefined) return nullLiteral
       const value = renderValue(raw)
@@ -85,11 +144,16 @@ async function loadCopyModule(): Promise<{ copyFrom: (sql: string) => CopyStream
       throw new Error('pg-copy-streams did not export copyFrom/from')
     }
     return { copyFrom: fn }
-  } catch {
-    throw new PgFluentError(
-      'PGFLUENT_NOT_IMPLEMENTED',
-      'db.copyFrom() requires the optional peer dependency "pg-copy-streams" (npm install pg-copy-streams)'
-    )
+  } catch (err) {
+    // Only mask "module not found" errors; re-throw other errors (e.g., version conflicts)
+    const code = (err as { code?: unknown } | null)?.code
+    if (code === 'MODULE_NOT_FOUND' || code === 'ERR_MODULE_NOT_FOUND') {
+      throw new PgFluentError(
+        'PGFLUENT_NOT_IMPLEMENTED',
+        'db.copyFrom() requires the optional peer dependency "pg-copy-streams" (npm install pg-copy-streams)'
+      )
+    }
+    throw err
   }
 }
 
@@ -104,8 +168,11 @@ export async function runCopy(
   options: CopyFromOptions = {}
 ): Promise<CopyFromResult> {
   try {
-    const mod = await loadCopyModule()
     const format = options.format ?? 'csv'
+    if (format !== 'csv' && format !== 'text') {
+      throw new PgFluentError('PGFLUENT_INVALID_QUERY', `Invalid COPY format: ${String(format)}`)
+    }
+    const mod = await loadCopyModule()
     const delimiter =
       options.delimiter ?? (format === 'csv' ? ',' : '\t')
     const columns =
@@ -121,58 +188,114 @@ export async function runCopy(
     }
 
     const client = await pool.connect()
+    let copyStream: CopyStream | undefined
+    let streamError: Error | undefined
     try {
-      const hasSchema = table.includes('.')
-      const target = hasSchema
-        ? table.split('.').map((p) => quoteIdent(p)).join('.')
-        : quoteIdent(table)
+      const target = quotedTableName(table)
       const header = `(${columns.map((c) => quoteIdent(c)).join(', ')})`
       const copySql = `COPY ${target} ${header} FROM STDIN WITH (FORMAT ${format.toUpperCase()}, DELIMITER ${sqlStringLiteral(delimiter)})`
-      const copyStream = mod.copyFrom(copySql)
+      copyStream = mod.copyFrom(copySql)
       // Record stream errors as they happen so a write-loop never hangs on a
       // dead stream and mid-stream failures reject the awaiting drain/finish.
-      let streamError: Error | undefined
+      streamError = undefined
       copyStream.on('error', (err: Error) => {
         streamError = err
       })
-      client.query(copyStream as unknown as Parameters<pg.Client['query']>[0])
+      // `pg-copy-streams` makes `client.query(stream)` return the stream itself,
+      // not a Promise. Guard both shapes so a synchronous return value does not
+      // break COPY (and a rejected Promise is still captured).
+      const queryResult: unknown = client.query(copyStream as unknown as Parameters<pg.Client['query']>[0])
+      if (
+        queryResult !== null &&
+        typeof queryResult === 'object' &&
+        typeof (queryResult as { catch?: unknown }).catch === 'function'
+      ) {
+        void (queryResult as Promise<unknown>).catch((err: unknown) => {
+          if (streamError === undefined) streamError = err as Error
+        })
+      }
 
       const write = async (line: string): Promise<void> => {
         if (streamError !== undefined) throw streamError
-        if (!copyStream.write(line)) await drain(copyStream)
-        if (streamError !== undefined) throw streamError
+        // Handle backpressure: if write returns false, wait for drain
+        if (!copyStream!.write(line)) {
+          await waitForStreamEvent(copyStream!, 'drain', () => streamError)
+          if (streamError !== undefined) throw streamError
+        }
       }
 
       if (Array.isArray(rowsOrStream)) {
         const lines = encodeRows(rowsOrStream, columns, format, delimiter)
         for (const line of lines) await write(`${line}\n`)
       } else {
-        for await (const row of rowsOrStream) {
+        // Process async iterable with proper backpressure
+        // We read rows one at a time and wait for each write to complete
+        const iterator = (rowsOrStream as AsyncIterable<Record<string, unknown>>)[Symbol.asyncIterator]()
+        for (;;) {
+          if (streamError !== undefined) throw streamError
+          const { value: row, done } = await iterator.next()
+          if (done) break
+          if (row === undefined) continue
           const line = encodeRows([row], columns, format, delimiter)[0]!
           await write(`${line}\n`)
         }
       }
-      copyStream.end()
-      await new Promise<void>((resolve, reject) => {
-        if (streamError !== undefined) {
-          reject(streamError)
-          return
-        }
-        copyStream.once('finish', () => resolve())
-        copyStream.once('error', (err: Error) => reject(err))
-      })
-      return { data: { rowCount: copyStream.rowCount }, error: null }
+      if (streamError !== undefined) throw streamError
+      copyStream!.end()
+      await waitForStreamEvent(copyStream!, 'finish', () => streamError)
+      return { data: { rowCount: copyStream!.rowCount }, error: null }
     } finally {
-      client.release()
+      // If COPY failed, don't release the connection back to the pool
+      // as it may be in an inconsistent state
+      if (copyStream && streamError) {
+        try { client.release(new Error('pg-fluent: connection destroyed after COPY failure')) } catch {}
+      } else {
+        client.release()
+      }
     }
   } catch (err) {
     return { data: null, error: err as Error }
   }
 }
 
-function drain(stream: CopyStream): Promise<void> {
+function waitForStreamEvent(
+  stream: CopyStream,
+  event: 'finish' | 'drain',
+  getError: () => Error | undefined
+): Promise<void> {
   return new Promise((resolve, reject) => {
-    stream.once('drain', () => resolve())
-    stream.once('error', (err: Error) => reject(err))
+    const error = getError()
+    if (error !== undefined) {
+      reject(error)
+      return
+    }
+    let settled = false
+    const cleanup = () => {
+      stream.off?.(event, onEvent)
+      stream.off?.('error', onError)
+      stream.off?.('close', onClose)
+    }
+    const succeed = () => {
+      if (settled) return
+      settled = true
+      cleanup()
+      resolve()
+    }
+    const fail = (err: Error) => {
+      if (settled) return
+      settled = true
+      cleanup()
+      reject(err)
+    }
+    const onEvent = () => succeed()
+    const onError = (...args: unknown[]) => {
+      const err = args[0]
+      fail(err instanceof Error ? err : new Error(String(err)))
+    }
+    const onClose = () =>
+      fail(getError() ?? new Error(`COPY stream closed before '${event}'`))
+    stream.once(event, onEvent)
+    stream.once('error', onError)
+    stream.once('close', onClose)
   })
 }

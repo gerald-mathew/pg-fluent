@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { databaseError } from '../../src/errors/index.js'
+import { databaseError, fromPgFluentError, PgFluentError, redactObject } from '../../src/errors/index.js'
 import { redactConnectionString, redactSecrets } from '../../src/errors/redact.js'
 
 describe('redactSecrets', () => {
@@ -12,6 +12,13 @@ describe('redactSecrets', () => {
   it('masks keyword passwords', () => {
     const out = redactSecrets('password=hunter2 host=localhost')
     expect(out).not.toContain('hunter2')
+  })
+
+  it('masks API keys, tokens and bearer credentials', () => {
+    const out = redactSecrets('api_key=abc123 Authorization: Bearer token456 secret: s3cret')
+    expect(out).not.toContain('abc123')
+    expect(out).not.toContain('token456')
+    expect(out).not.toContain('s3cret')
   })
 
   it('leaves ordinary messages untouched', () => {
@@ -40,6 +47,29 @@ describe('databaseError', () => {
       message: 'canceling statement due to user request password=hunter2',
     })
     expect(err).toMatchObject({ kind: 'timeout', status: 504, message: 'canceling statement due to user request password=****' })
+  })
+
+  it('redacts nested raw error objects without changing the classified shape', () => {
+    const err = databaseError({
+      code: '42P01',
+      message: { text: 'failed password=hunter2', nested: { note: 'api_key=abc123' } } as never,
+      detail: [{ note: 'Bearer token456' }] as never,
+    })
+    expect(err.message).not.toContain('hunter2')
+    expect(err.message).not.toContain('abc123')
+    expect(err.details).not.toContain('bearer456')
+    expect(Object.keys(err).sort()).toEqual(['code', 'details', 'hint', 'kind', 'message', 'status'])
+  })
+
+  it('redacts nested causes on pg-fluent errors', () => {
+    const err = new PgFluentError('PGFLUENT_INTERNAL', 'boom', {
+      cause: { nested: { text: 'password=hunter2' } },
+    })
+    expect(fromPgFluentError(err).details).toBe('')
+    expect(JSON.stringify(err)).not.toContain('hunter2')
+    expect(redactObject({ nested: { text: 'password=hunter2' } })).toEqual({
+      nested: { text: 'password=****' },
+    })
   })
 })
 

@@ -31,7 +31,7 @@ export function quoteQualified(schema: string, name: string): string {
   return `${quoteIdent(schema)}.${quoteIdent(name)}`
 }
 
-const CAST_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?(?:\[\])*$/
+const CAST_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)?(?:\(\d+(?:,\d+)?\))?(?:\[\])*$/
 
 /**
  * Validate a cast/type name and return its qualified, quoted form.
@@ -43,12 +43,13 @@ export function quoteCast(type: string): string {
   if (!CAST_RE.test(type)) {
     throw new PgFluentError('PGFLUENT_INVALID_QUERY', `Invalid cast type: ${sanitize(type)}`)
   }
-  const arrayMatch = /(\[\])*$/.exec(type)
-  const dims = arrayMatch ? arrayMatch[0] : ''
-  const base = dims ? type.slice(0, -dims.length) : type
+  const dims = /(\[\])*$/.exec(type)?.[0] ?? ''
+  const withoutArrays = type.slice(0, type.length - dims.length)
+  const modifier = /(\(\d+(?:,\d+)?\))$/.exec(withoutArrays)?.[0] ?? ''
+  const base = withoutArrays.slice(0, withoutArrays.length - modifier.length)
   const parts = base.split('.')
   const rendered = parts.map((p) => quoteIdent(p)).join('.')
-  return rendered + dims
+  return rendered + modifier + dims
 }
 
 /**

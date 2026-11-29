@@ -1,5 +1,5 @@
 import { parseRequest, type RawRequest } from '../parser/request.js'
-import { planRead, planStream, type ReadPlan } from '../planner/read.js'
+import { planRead, planStream, type ReadOptions, type ReadPlan } from '../planner/read.js'
 import { buildReadResponse } from '../response/build.js'
 import { buildErrorResponse } from '../response/error.js'
 import { runAndRollback, type Executor, type QueryResult } from '../exec/executor.js'
@@ -254,6 +254,27 @@ async function resolveCount(
   return undefined
 }
 
+/**
+ * Read options for a request. When `*` is combined with aggregates, every
+ * table column must appear in GROUP BY, so resolve them from the schema cache.
+ */
+async function readOptionsFor(
+  req: ParsedRequest,
+  options: AdapterOptions,
+  schemaCache: SchemaCache
+): Promise<ReadOptions> {
+  const base: ReadOptions = { maxRows: options.maxRows }
+  if (
+    req.resource.kind !== 'table' ||
+    !req.select.some((item) => item.kind === 'star') ||
+    !req.select.some((item) => item.kind === 'aggregate')
+  ) {
+    return base
+  }
+  const table = await schemaCache.getTable(req.schema, req.resource.name)
+  return { ...base, tableColumns: table?.columns.map((column) => column.name) }
+}
+
 interface RenderedPlan {
   text: string
   values: unknown[]
@@ -272,9 +293,11 @@ async function buildPlan(
   }
   if (req.method === 'GET' || req.method === 'HEAD') {
     await resolveRelationships(req, schemaCache)
-    const plan = planRead(req, { maxRows: options.maxRows })
+    await resolveFilterRelationships(req, schemaCache)
+    const plan = planRead(req, await readOptionsFor(req, options, schemaCache))
     return { text: plan.text, values: plan.values, dataText: plan.dataText ?? plan.text }
   }
+  await resolveFilterRelationships(req, schemaCache)
   const plan = await planWrite(req, {
     allowUnfilteredMutations: options.allowUnfilteredMutations,
     schemaCache,
@@ -463,7 +486,7 @@ export function createFetchAdapter(options: AdapterOptions): typeof fetch {
               new PgFluentError('PGFLUENT_INVALID_QUERY', 'Streaming is not available for HEAD queries')
             )
           }
-          const streamPlan = planStream(req, { maxRows: options.maxRows })
+          const streamPlan = planStream(req, await readOptionsFor(req, options, schemaCache))
           return streamResponse(
             options.executor,
             options.getRouteContext?.(req),
@@ -471,7 +494,7 @@ export function createFetchAdapter(options: AdapterOptions): typeof fetch {
             streamPlan.values
           )
         }
-        const plan = planRead(req, { maxRows: options.maxRows })
+        const plan = planRead(req, await readOptionsFor(req, options, schemaCache))
         const result = await executeStatement(options, req, plan.text, plan.values, true)
         const countOverride = await resolveCount(options, req, plan)
         return buildReadResponse({
@@ -483,6 +506,7 @@ export function createFetchAdapter(options: AdapterOptions): typeof fetch {
         })
       }
 
+      await resolveFilterRelationships(req, schemaCache)
       const plan = await planWrite(req, {
         allowUnfilteredMutations: options.allowUnfilteredMutations,
         schemaCache,

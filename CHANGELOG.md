@@ -2,6 +2,40 @@
 
 Notable changes to pg-fluent. Releases before 0.2.0 predate this file.
 
+## 0.4.0 - 2026-11-29
+
+### Added
+
+- Schema cache now has TTL, LRU eviction, stampede de-duplication, generation-aware
+  refresh, and explicit `pg_catalog` qualification for all catalog lookups.
+- LISTEN/NOTIFY now supports quoted channel names, deferred `UNLISTEN`, per-channel
+  re-LISTEN retries, NOTICE events, and safe callback draining on `stop()`.
+- New unit coverage for planner, parser, cache, COPY, RPC, redaction, retries,
+  observability, embeds, clients, and LISTEN state transitions.
+
+### Changed
+
+- Upserts preserve omitted columns, batch inserts bind rows as a single JSONB
+  parameter, and embedded filters are resolved for mutations.
+- RPC overloads are disambiguated by argument types; `json[]`/`jsonb[]` arguments,
+  cast modifiers, and scalar-result filters are handled explicitly.
+- COPY now validates formats and table names, escapes delimiters and control
+  characters, applies backpressure to async iterables, and destroys connections
+  after stream failures.
+- Transaction clients no longer share the parent's schema cache, and `close()`
+  now invalidates derived clients consistently.
+
+### Fixed
+
+- Self-referential and composite-FK embeds, spread embeds, nested `!inner`
+  filters, and multi-level relation filters.
+- PATCH array validation, `GROUP BY *` with aggregates, and text-search config
+  validation.
+- Secret redaction in nested errors, awaited OpenTelemetry span cleanup, retry
+  classification, primary routing for NOTIFY, and stream/connection cleanup.
+- Parser handling of JSON path escapes, quoted identifiers, CSV column names,
+  list escapes, order modifiers, and resource names.
+
 ## 0.3.0 - 2026-11-13
 
 ### Changed

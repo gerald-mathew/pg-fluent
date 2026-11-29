@@ -78,6 +78,11 @@ describe('planRead', () => {
     expect(read().text).toContain('__pgfl_count')
   })
 
+  it('rejects invalid full-text search configurations', () => {
+    const { req } = plan('todos?task=fts(english;drop).hello')
+    expect(() => planRead(req, { maxRows: 1000 })).toThrow(/Invalid text search configuration/)
+  })
+
   it('builds a planner-estimate query for count=planned', () => {
     const { read } = plan('todos?select=id&done=eq.false', 'GET', undefined, {
       prefer: 'count=planned',
@@ -104,7 +109,7 @@ describe('planRead', () => {
     expect(p.countPlanText).toContain('SELECT 1')
   })
 
-  it('uses an unbounded exact count for estimated when maxRows is infinite', () => {
+  it('bounds estimated count to 1001 when maxRows is infinite', () => {
     const req = parseRequest(
       {
         url: 'http://x/todos?select=id&done=eq.false',
@@ -113,7 +118,7 @@ describe('planRead', () => {
       },
       ctx
     )
-    expect(planRead(req, { maxRows: Infinity }).countText).not.toContain('LIMIT')
+    expect(planRead(req, { maxRows: Infinity }).countText).toContain('LIMIT 1001')
   })
 
   it('includes top-level !inner conditions in the count query', () => {
@@ -203,9 +208,11 @@ describe('filter SQL rendering', () => {
     expect(where('a=is.not_null').text).toBe('"t"."a" IS NOT NULL')
   })
 
-  it('treats eq.null / neq.null as IS NULL / IS NOT NULL', () => {
-    expect(where('a=eq.null').text).toBe('"t"."a" IS NULL')
-    expect(where('a=neq.null').text).toBe('"t"."a" IS NOT NULL')
+  it('treats eq.null / neq.null as string comparison, use is.null for IS NULL', () => {
+    expect(where('a=eq.null').text).toBe('"t"."a" = $1')
+    expect(where('a=neq.null').text).toBe('"t"."a" <> $1')
+    expect(where('a=is.null').text).toBe('"t"."a" IS NULL')
+    expect(where('a=is.not_null').text).toBe('"t"."a" IS NOT NULL')
     expect(where('a=eq.1').text).toBe('"t"."a" = $1')
     expect(where('a=neq.1').text).toBe('"t"."a" <> $1')
   })
