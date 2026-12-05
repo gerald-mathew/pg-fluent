@@ -33,9 +33,12 @@ concurrency:
 jobs:
   publish:
     name: npm.pkg.github.com
+    # Only publish from the tag-triggered CI run (or manual dispatch). The
+    # same commit is also pushed to main, which would trigger a duplicate
+    # publish attempt for the same version.
     if: >
       github.event_name == 'workflow_dispatch' ||
-      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v'))
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -73,14 +76,29 @@ jobs:
           node-version: 24
           cache: npm
           registry-url: https://npm.pkg.github.com
+      - name: Skip if already published
+        if: steps.tag.outputs.publish == 'true'
+        id: published
+        shell: bash
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION="$(node -p "require('./package.json').version")"
+          NAME="@gerald-mathew/pg-fluent"
+          if npm view "${NAME}@${VERSION}" version --registry=https://npm.pkg.github.com >/dev/null 2>&1; then
+            echo "Version ${VERSION} already published to GitHub Packages; skipping."
+            echo "already=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "already=false" >> "$GITHUB_OUTPUT"
+          fi
       - run: npm ci
-        if: steps.tag.outputs.publish == 'true'
+        if: steps.tag.outputs.publish == 'true' && steps.published.outputs.already != 'true'
       - run: npm run build
-        if: steps.tag.outputs.publish == 'true'
+        if: steps.tag.outputs.publish == 'true' && steps.published.outputs.already != 'true'
       - run: npm run check:package
-        if: steps.tag.outputs.publish == 'true'
+        if: steps.tag.outputs.publish == 'true' && steps.published.outputs.already != 'true'
       - name: Scope name for GitHub Packages
-        if: steps.tag.outputs.publish == 'true'
+        if: steps.tag.outputs.publish == 'true' && steps.published.outputs.already != 'true'
         run: |
           node -e "
           const fs = require('fs');
@@ -90,6 +108,6 @@ jobs:
           fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
           "
       - run: npm publish
-        if: steps.tag.outputs.publish == 'true'
+        if: steps.tag.outputs.publish == 'true' && steps.published.outputs.already != 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
