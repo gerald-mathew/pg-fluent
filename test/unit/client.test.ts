@@ -2,6 +2,7 @@ import pg from 'pg'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createClient } from '../../src/client.js'
 import { PgClientExecutor, PgExecutor } from '../../src/exec/executor.js'
+import { runUnsafe } from '../../src/raw/index.js'
 
 function stubPool(): pg.Pool {
   const pool = new pg.Pool()
@@ -34,6 +35,15 @@ describe('client use-after-close', () => {
       error: null,
       data: [{ id: 1 }],
     })
+    await db.close()
+  })
+
+  it('does not enable parameterless raw SQL globally after db.unsafe()', async () => {
+    const db = createClient({ pool: stubPool() })
+    await db.unsafe('select 1')
+    expect(() => runUnsafe(new PgExecutor(stubPool()), 'select 1')).toThrow(
+      /no bound parameters/
+    )
     await db.close()
   })
 
@@ -136,5 +146,57 @@ describe('executor rollback safety', () => {
       })
     ).rejects.toMatchObject({ code: 'PGFLUENT_INTERNAL' })
     expect(release).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not retry a rollback after a nested savepoint rollback destroyed the connection', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {})
+    const queries: string[] = []
+    const release = vi.fn()
+    const query = vi.fn(async (text: string) => {
+      queries.push(text)
+      if (text.startsWith('ROLLBACK TO SAVEPOINT')) throw new Error('connection lost')
+      return { rows: [], rowCount: 0 }
+    })
+    const client = { query, release } as unknown as pg.PoolClient
+    const executor = new PgClientExecutor(client)
+
+    await expect(
+      executor.transaction(async (tx) => {
+        await tx.transaction(async () => {
+          throw new Error('inner failure')
+        })
+      })
+    ).rejects.toMatchObject({ code: 'PGFLUENT_INTERNAL' })
+
+    expect(queries.filter((text) => text === 'ROLLBACK')).toHaveLength(0)
+    expect(release).toHaveBeenCalledTimes(1)
+  })
+})
+
+describe('executor abort handling', () => {
+  it('releases the connection when aborted while waiting for one', async () => {
+    let resolveConnect!: (client: pg.PoolClient) => void
+    const query = vi.fn(async () => ({ rows: [], rowCount: 0 }))
+    const release = vi.fn()
+    const client = { query, release } as unknown as pg.PoolClient
+    const pool = {
+      connect: vi.fn(
+        () =>
+          new Promise<pg.PoolClient>((resolve) => {
+            resolveConnect = resolve
+          })
+      ),
+    } as unknown as pg.Pool
+    const executor = new PgExecutor(pool)
+    const controller = new AbortController()
+
+    const pending = executor.queryWithSignal!('select 1', [], controller.signal)
+    controller.abort()
+    resolveConnect(client)
+
+    await expect(pending).rejects.toMatchObject({ code: 'PGFLUENT_ABORTED' })
+    expect(query).not.toHaveBeenCalled()
+    expect(release).toHaveBeenCalledTimes(1)
+    expect(release.mock.calls[0]?.[0]).toBeInstanceOf(Error)
   })
 })

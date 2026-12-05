@@ -1,6 +1,6 @@
 {
   "name": "pg-fluent",
-  "version": "0.4.2",
+  "version": "0.5.0",
   "description": "Supabase-style fluent query API (postgrest-js) executed directly against PostgreSQL over the wire protocol.",
   "license": "MIT",
   "author": "Mathew Gerald <mathewgerald.14@gmail.com>",
@@ -37,7 +37,9 @@
     "pg-fluent": "./dist/cli.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "docs/UPSTREAM.md",
+    "CHANGELOG.md"
   ],
   "scripts": {
     "build": "tsup && tsc -p tsconfig.build.json && node scripts/build-cjs-types.mjs",
@@ -53,7 +55,8 @@
     "attw": "attw --pack .",
     "check:dist": "node scripts/check-dist.mjs",
     "check:package": "node scripts/check-dist.mjs && publint && attw --pack .",
-    "prepublishOnly": "npm run build && npm run check:package"
+    "prepack": "npm run build",
+    "prepublishOnly": "npm run check:package"
   },
   "dependencies": {
     "@supabase/postgrest-js": "2.120.0",
@@ -61,7 +64,7 @@
     "pg-cursor": "^2.22.1"
   },
   "peerDependencies": {
-    "@opentelemetry/api": "1.10.0",
+    "@opentelemetry/api": "^1.9.0",
     "pg-copy-streams": "^7.0.0"
   },
   "peerDependenciesMeta": {
@@ -102,8 +105,5 @@
     "query-builder",
     "sql",
     "pg"
-  ],
-  "allowScripts": {
-    "esbuild": false
-  }
+  ]
 }

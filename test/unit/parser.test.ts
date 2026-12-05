@@ -122,6 +122,14 @@ describe('parseOrder', () => {
     expect(terms[1]).toMatchObject({ column: { base: 'age' }, ascending: true })
   })
 
+  it('preserves dots inside JSON-path order keys when peeling modifiers', () => {
+    const terms = parseOrder('data->>profile.name.asc')
+    expect(terms[0]).toMatchObject({
+      column: { base: 'data', steps: [{ op: '->>', key: 'profile.name' }] },
+      ascending: true,
+    })
+  })
+
   it('rejects conflicting duplicate modifiers', () => {
     expect(errorCode(() => parseOrder('id.asc.desc'))).toBe('PGFLUENT_INVALID_QUERY')
     expect(errorCode(() => parseOrder('id.nullsfirst.nullslast'))).toBe('PGFLUENT_INVALID_QUERY')

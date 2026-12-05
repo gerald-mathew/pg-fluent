@@ -1,4 +1,4 @@
-import { readFile } from 'node:fs/promises'
+import { access, readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
@@ -6,6 +6,15 @@ const root = fileURLToPath(new URL('..', import.meta.url))
 const base = pathToFileURL(root)
 
 let failed = false
+
+async function mustExist(file) {
+  try {
+    await access(new URL(file, base))
+  } catch {
+    console.error(`${file}: missing from dist build output`)
+    failed = true
+  }
+}
 
 for (const file of ['dist/index.js', 'dist/cli.js']) {
   const source = await readFile(new URL(file, base), 'utf8')
@@ -16,6 +25,21 @@ for (const file of ['dist/index.js', 'dist/cli.js']) {
     )
     failed = true
   }
+}
+
+const cli = await readFile(new URL('dist/cli.js', base), 'utf8')
+if (!cli.startsWith('#!/usr/bin/env node')) {
+  console.error('dist/cli.js: missing node shebang')
+  failed = true
+}
+
+for (const file of [
+  'dist/index.d.ts',
+  'dist/index.d.cts',
+  'dist/cli/index.d.ts',
+  'dist/cli/index.d.cts',
+]) {
+  await mustExist(file)
 }
 
 for (const [file, loader] of [

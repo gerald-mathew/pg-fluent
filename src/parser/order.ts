@@ -39,23 +39,36 @@ export function parseOrder(value: string): OrderTerm[] {
     if (term === '') continue
     let relation: string[] = []
     let columnToken: string
-    let rest: string
+    let modifierParts: string[]
     const related = /^("[^"]+"|[A-Za-z_][A-Za-z0-9_]*(?:\.(?:"[^"]+"|[A-Za-z_][A-Za-z0-9_]*))*)\(([^)]*)\)(.*)$/.exec(term)
     if (related) {
       relation = splitRelationToken(related[1]!)
       columnToken = related[2]!.trim()
-      rest = related[3]!
+      modifierParts = related[3]!.split('.').filter((p) => p !== '')
     } else {
+      // Peel only recognized trailing modifier suffixes from the right so JSON
+      // path keys containing dots (e.g. data->>profile.name.asc) are preserved.
       const parts = term.split('.')
-      columnToken = parts.shift()!
-      rest = parts.map((p) => `.${p}`).join('')
+      let end = parts.length
+      const peeled: string[] = []
+      while (end > 1) {
+        const last = parts[end - 1]!
+        if (last === 'asc' || last === 'desc' || last === 'nullsfirst' || last === 'nullslast') {
+          peeled.unshift(last)
+          end--
+        } else {
+          break
+        }
+      }
+      columnToken = parts.slice(0, end).join('.')
+      modifierParts = peeled
     }
     if (!columnToken) throw new PgFluentError('PGFLUENT_INVALID_QUERY', `Invalid order term: ${term}`)
     let ascending = true
     let nullsFirst: boolean | undefined
     let directionSeen = false
     let nullsSeen = false
-    for (const part of rest.split('.').filter((p) => p !== '')) {
+    for (const part of modifierParts) {
       if (part === 'asc' || part === 'desc') {
         if (directionSeen) throw new PgFluentError('PGFLUENT_INVALID_QUERY', `Duplicate order direction: ${term}`)
         directionSeen = true

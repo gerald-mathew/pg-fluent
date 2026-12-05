@@ -10,7 +10,6 @@ import {
   makeIdentifier,
   makeSqlTag,
   runUnsafe,
-  setAllowUnsafeSql,
   type IdentifierFragment,
   type RawResult,
   type SqlTag,
@@ -60,6 +59,8 @@ export interface PgFluentConfig {
   telemetry?: boolean
   connections?: Record<string, ConnectionConfig>
   defaultConnection?: string
+  /** Read replicas for the top-level/default connection. */
+  replicas?: import('./connections/types.js').ReplicaConfig[]
 }
 
 export interface PgFluentExtras<Database = unknown> {
@@ -171,9 +172,9 @@ function guardExecutor(executor: Executor, state: ClosedState): Executor {
         }
       : undefined,
     stream: executor.stream
-      ? async function* (text, values, ctx) {
+      ? async function* (text, values, ctx, signal) {
           check()
-          yield* executor.stream!(text, values, ctx)
+          yield* executor.stream!(text, values, ctx, signal)
         }
       : undefined,
   }
@@ -217,7 +218,8 @@ interface BuiltOptions {
 
 function buildPoolForSingle(
   config: SingleConnectionConfig,
-  statementTimeoutDefault: number | null
+  statementTimeoutDefault: number | null,
+  schemas: string[] = []
 ): { pool: pg.Pool; owned: boolean; onIdleError: (err: unknown) => void } {
   if (config.pool instanceof pg.Pool) {
     return { pool: config.pool, owned: false, onIdleError: () => {} }
@@ -234,6 +236,12 @@ function buildPoolForSingle(
     // Apply user pool config but prevent overriding critical settings
     const { statement_timeout: _statementTimeout, ...userPoolConfig } = config.pool
     Object.assign(poolConfig, userPoolConfig)
+  }
+
+  // Ensure RPC/function bodies that use unqualified names resolve in configured schemas.
+  if (poolConfig.options === undefined && schemas.length > 0) {
+    const sp = schemas.map((s) => `"${s.replace(/"/g, '""')}"`).join(',')
+    poolConfig.options = `-c search_path=${sp},public`
   }
 
   const timeout = config.statementTimeoutMs === undefined ? statementTimeoutDefault : config.statementTimeoutMs
@@ -255,7 +263,8 @@ function buildPoolForSingle(
 function buildListenConfig(
   config: SingleConnectionConfig,
   pool: pg.Pool,
-  statementTimeoutDefault: number | null
+  statementTimeoutDefault: number | null,
+  schemas: string[] = []
 ): pg.PoolConfig {
   const listenConfig: pg.PoolConfig = { ...pool.options }
   if (config.connectionString !== undefined) listenConfig.connectionString = config.connectionString
@@ -268,6 +277,10 @@ function buildListenConfig(
   if (config.pool !== undefined && !(config.pool instanceof pg.Pool)) {
     const { statement_timeout: _statementTimeout, ...userPoolConfig } = config.pool
     Object.assign(listenConfig, userPoolConfig)
+  }
+  if (listenConfig.options === undefined && schemas.length > 0) {
+    const sp = schemas.map((s) => `"${s.replace(/"/g, '""')}"`).join(',')
+    listenConfig.options = `-c search_path=${sp},public`
   }
   // Pool-only knobs have no meaning for a standalone client.
   delete listenConfig.max
@@ -421,13 +434,12 @@ function buildClient<Database>(
       text: string,
       params?: readonly unknown[]
     ): Promise<RawResult<T>> {
-      // `db.unsafe()` is the documented trusted-SQL escape hatch, so it is the
-      // explicit opt-in point for the lower-level parameterless-SQL guard.
-      // The closed check happens in the guarded executor and is returned as a
-      // classified `{ data, error }` result.
-      setAllowUnsafeSql(true)
+      // `db.unsafe()` is the documented trusted-SQL escape hatch, so it passes
+      // the per-call opt-in to the lower-level parameterless-SQL guard instead
+      // of mutating global state. The closed check happens in the guarded
+      // executor and is returned as a classified `{ data, error }` result.
       try {
-        return await runUnsafe<T>(guardedExecutor, text, params)
+        return await runUnsafe<T>(guardedExecutor, text, params, true)
       } catch (err) {
         const error = classifyError(err)
         return { data: null, error, count: null, status: error.status, statusText: 'Error' }
@@ -568,7 +580,7 @@ const buildOne = (name: string, cfg: PgFluentConfig): PgFluentClient<any> => {
       bundle = (function () {
         if (isRouted(named)) {
           const routed = named as RoutedConnectionConfig
-          const primary = buildPoolForSingle(routed.primary, statementTimeoutDefault)
+          const primary = buildPoolForSingle(routed.primary, statementTimeoutDefault, schemas)
           primary.pool.on('error', onIdleError)
           const replicas: Executor[] = []
           const allPools: pg.Pool[] = []
@@ -577,7 +589,7 @@ const buildOne = (name: string, cfg: PgFluentConfig): PgFluentClient<any> => {
             { pool: primary.pool, listener: onIdleError },
           ]
           for (const rep of routed.replicas ?? []) {
-            const sp2 = buildPoolForSingle(rep, statementTimeoutDefault)
+            const sp2 = buildPoolForSingle(rep, statementTimeoutDefault, schemas)
             sp2.pool.on('error', onIdleError)
             replicas.push(new PgExecutor(sp2.pool))
             if (sp2.owned) allPools.push(sp2.pool)
@@ -590,20 +602,34 @@ const buildOne = (name: string, cfg: PgFluentConfig): PgFluentClient<any> => {
             owned: primary.owned,
             ownedPools: allPools,
             poolErrorListeners,
-            listenConfig: buildListenConfig(routed.primary, primary.pool, statementTimeoutDefault),
+            listenConfig: buildListenConfig(routed.primary, primary.pool, statementTimeoutDefault, schemas),
           }
         }
         const c = named as SingleConnectionConfig
-        const sp = buildPoolForSingle(c, statementTimeoutDefault)
-        sp.pool.on('error', onIdleError)
-        const allPools = sp.owned ? [sp.pool] : []
+        const primary = buildPoolForSingle(c, statementTimeoutDefault, schemas)
+        primary.pool.on('error', onIdleError)
+        const allPools = primary.owned ? [primary.pool] : []
+        const poolErrorListeners: Array<{ pool: pg.Pool; listener: (err: unknown) => void }> = [
+          { pool: primary.pool, listener: onIdleError },
+        ]
+        const replicas: Executor[] = []
+        for (const rep of c.replicas ?? []) {
+          const sp2 = buildPoolForSingle(rep, statementTimeoutDefault, schemas)
+          sp2.pool.on('error', onIdleError)
+          replicas.push(new PgExecutor(sp2.pool))
+          if (sp2.owned) allPools.push(sp2.pool)
+          poolErrorListeners.push({ pool: sp2.pool, listener: onIdleError })
+        }
+        const executor = replicas.length > 0
+          ? new RoutingExecutor({ primary: new PgExecutor(primary.pool), replicas })
+          : new PgExecutor(primary.pool)
         return {
-          executor: new PgExecutor(sp.pool),
-          pool: sp.pool,
-          owned: sp.owned,
+          executor,
+          pool: primary.pool,
+          owned: primary.owned,
           ownedPools: allPools,
-          poolErrorListeners: [{ pool: sp.pool, listener: onIdleError }],
-          listenConfig: buildListenConfig(c, sp.pool, statementTimeoutDefault),
+          poolErrorListeners,
+          listenConfig: buildListenConfig(c, primary.pool, statementTimeoutDefault, schemas),
         }
       })()
     } else {
@@ -617,17 +643,32 @@ const buildOne = (name: string, cfg: PgFluentConfig): PgFluentClient<any> => {
         ssl: cfg.ssl,
         pool: cfg.pool,
         statementTimeoutMs: cfg.statementTimeoutMs,
+        replicas: (cfg as unknown as SingleConnectionConfig).replicas,
       }
-      const sp = buildPoolForSingle(base, statementTimeoutDefault)
-      sp.pool.on('error', onIdleError)
-      const allPools = sp.owned ? [sp.pool] : []
+      const primary = buildPoolForSingle(base, statementTimeoutDefault, schemas)
+      primary.pool.on('error', onIdleError)
+      const allPools = primary.owned ? [primary.pool] : []
+      const poolErrorListeners: Array<{ pool: pg.Pool; listener: (err: unknown) => void }> = [
+        { pool: primary.pool, listener: onIdleError },
+      ]
+      const replicas: Executor[] = []
+      for (const rep of base.replicas ?? []) {
+        const sp2 = buildPoolForSingle(rep, statementTimeoutDefault, schemas)
+        sp2.pool.on('error', onIdleError)
+        replicas.push(new PgExecutor(sp2.pool))
+        if (sp2.owned) allPools.push(sp2.pool)
+        poolErrorListeners.push({ pool: sp2.pool, listener: onIdleError })
+      }
+      const executor = replicas.length > 0
+        ? new RoutingExecutor({ primary: new PgExecutor(primary.pool), replicas })
+        : new PgExecutor(primary.pool)
       bundle = {
-        executor: new PgExecutor(sp.pool),
-        pool: sp.pool,
-        owned: sp.owned,
+        executor,
+        pool: primary.pool,
+        owned: primary.owned,
         ownedPools: allPools,
-        poolErrorListeners: [{ pool: sp.pool, listener: onIdleError }],
-        listenConfig: buildListenConfig(base, sp.pool, statementTimeoutDefault),
+        poolErrorListeners,
+        listenConfig: buildListenConfig(base, primary.pool, statementTimeoutDefault, schemas),
       }
     }
 

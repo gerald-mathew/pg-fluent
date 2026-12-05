@@ -90,6 +90,19 @@ describe.skipIf(!available)('embedded resources', () => {
     expect(data).toEqual([{ name: 'alice', pf_posts: [{ title: 'hello' }] }])
   })
 
+  it('resolves relations nested inside an embed-level or filter', async () => {
+    const { data, error } = await db
+      .from('pf_users')
+      .select('name, pf_posts(title)')
+      .or('pf_users.name.eq.alice,title.eq.first post', { referencedTable: 'pf_posts' })
+      .order('name')
+    expect(error).toBeNull()
+    expect(data).toEqual([
+      { name: 'alice', pf_posts: [{ title: 'hello' }] },
+      { name: 'gerald', pf_posts: [{ title: 'first post' }] },
+    ])
+  })
+
   it('embeds through a junction table (many-to-many)', async () => {
     const { data } = await db.from('pf_todos').select('id, pf_tags(tag)').eq('id', 1).single()
     expect(data).toMatchObject({

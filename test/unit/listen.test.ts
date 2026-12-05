@@ -98,7 +98,7 @@ describe('ListenManager', () => {
     expect(client.queries).toEqual(['LISTEN "one"', 'LISTEN "two"'])
   })
 
-  it('emits an error event when a LISTEN query fails', async () => {
+  it('emits an error event and rejects when a LISTEN query fails', async () => {
     const manager = makeManager()
     const errors: Error[] = []
     manager.on('error', (err) => errors.push(err as Error))
@@ -107,9 +107,23 @@ describe('ListenManager', () => {
       return {}
     }
 
-    await manager.subscribe('bad', () => {})
+    await expect(manager.subscribe('bad', () => {})).rejects.toMatchObject({
+      code: 'PGFLUENT_CONNECTION',
+    })
 
     expect(errors.some((err) => err.message === 'query boom')).toBe(true)
+  })
+
+  it('rejects subscribe when the initial connection cannot be established', async () => {
+    const manager = makeManager()
+    pgState.connectHook = async () => {
+      throw new Error('connect down')
+    }
+
+    await expect(manager.subscribe('chan', () => {})).rejects.toMatchObject({
+      code: 'PGFLUENT_CONNECTION',
+    })
+    expect(pgState.clients[0]!.queries).toEqual([])
   })
 
   it('reports rejected async notification callbacks through the error event', async () => {
@@ -130,17 +144,17 @@ describe('ListenManager', () => {
   it('defers a pending UNLISTEN until the next successful connection', async () => {
     vi.useFakeTimers()
     const manager = makeManager({ maxReconnectAttempts: 3 })
-    pgState.connectHook = async (client) => {
-      if (pgState.clients.indexOf(client) === 0) throw new Error('connect down')
-    }
-
     const sub = await manager.subscribe('chan', () => {})
-    expect(pgState.clients[0]!.queries).toEqual([])
 
+    // Simulate a dropped connection; the first reconnect attempt fails.
+    pgState.connectHook = async (client) => {
+      if (pgState.clients.indexOf(client) === 1) throw new Error('connect down')
+    }
+    pgState.clients[0]!.emit('error', new Error('drop'))
     await sub.unlisten()
-    await vi.advanceTimersByTimeAsync(1500)
+    await vi.advanceTimersByTimeAsync(3500)
 
-    const reconnected = pgState.clients[1]!
+    const reconnected = pgState.clients[2]!
     expect(reconnected.queries).toContain('UNLISTEN "chan"')
     expect(reconnected.queries).not.toContain('LISTEN "chan"')
   })
@@ -148,15 +162,17 @@ describe('ListenManager', () => {
   it('defers UNLISTEN * until the next successful connection', async () => {
     vi.useFakeTimers()
     const manager = makeManager({ maxReconnectAttempts: 3 })
-    pgState.connectHook = async (client) => {
-      if (pgState.clients.indexOf(client) === 0) throw new Error('connect down')
-    }
-
     await manager.subscribe('chan', () => {})
-    await manager.unlistenAll()
-    await vi.advanceTimersByTimeAsync(1500)
 
-    const reconnected = pgState.clients[1]!
+    // Simulate a dropped connection; the first reconnect attempt fails.
+    pgState.connectHook = async (client) => {
+      if (pgState.clients.indexOf(client) === 1) throw new Error('connect down')
+    }
+    pgState.clients[0]!.emit('error', new Error('drop'))
+    await manager.unlistenAll()
+    await vi.advanceTimersByTimeAsync(3500)
+
+    const reconnected = pgState.clients[2]!
     expect(reconnected.queries).toContain('UNLISTEN *')
     expect(reconnected.queries).not.toContain('LISTEN "chan"')
   })
@@ -198,7 +214,9 @@ describe('ListenManager', () => {
       throw new Error('connect down')
     }
 
-    await manager.subscribe('chan', () => {})
+    await expect(manager.subscribe('chan', () => {})).rejects.toMatchObject({
+      code: 'PGFLUENT_CONNECTION',
+    })
     expect(pgState.clients).toHaveLength(1)
 
     await vi.advanceTimersByTimeAsync(4000)
@@ -218,6 +236,31 @@ describe('ListenManager', () => {
     expect(pgState.clients).toHaveLength(2)
     await vi.advanceTimersByTimeAsync(3000)
     expect(pgState.clients).toHaveLength(2)
+  })
+
+  it('does not resurrect a listener when stop races an in-flight connect', async () => {
+    const manager = makeManager()
+    let releaseConnect!: () => void
+    const gate = new Promise<void>((resolve) => {
+      releaseConnect = resolve
+    })
+    pgState.connectHook = async () => {
+      await gate
+    }
+    const connected = vi.fn()
+    manager.on('connected', connected)
+
+    const subscribing = manager.subscribe('chan', () => {})
+    await Promise.resolve()
+    const stopping = manager.stop()
+    releaseConnect()
+    await stopping
+
+    await expect(subscribing).rejects.toMatchObject({ code: 'PGFLUENT_CLOSED' })
+    expect(connected).not.toHaveBeenCalled()
+    expect((manager as any).running).toBe(false)
+    expect((manager as any).client).toBeNull()
+    expect(pgState.clients[0]!.endCount).toBeGreaterThanOrEqual(1)
   })
 
   it('rejects subscribe and ensureConnected after stop without opening a connection', async () => {

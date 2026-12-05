@@ -8,32 +8,79 @@ name: Publish to GitHub Packages
 # renamed to @gerald-mathew/pg-fluent inside the checkout; the repository's
 # package.json is never modified.
 #
-# Runs automatically on a v* tag, or manually (Actions -> Publish to GitHub
-# Packages -> Run workflow) to backfill a version already published to npm.
+# Runs automatically after a successful CI run for a v* tag, or manually
+# (Actions -> Publish to GitHub Packages -> Run workflow) to backfill.
 
 on:
-  push:
-    tags: ['v*']
+  workflow_run:
+    workflows: ['ci']
+    types: [completed]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Tag to publish (must match vX.Y.Z and package.json version)'
+        required: true
+        type: string
 
 permissions:
   contents: read
   packages: write
 
+concurrency:
+  group: publish-github-packages-${{ github.event.workflow_run.head_sha || inputs.tag || github.ref }}
+  cancel-in-progress: false
+
 jobs:
   publish:
     name: npm.pkg.github.com
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
-          node-version: 22
+          ref: ${{ github.event.workflow_run.head_sha || inputs.tag }}
+          fetch-depth: 0
+      - name: Resolve release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="$(git tag --points-at "${{ github.event.workflow_run.head_sha }}" | grep -E '^v[0-9]' | head -n 1 || true)"
+          fi
+          if [ -z "$TAG" ]; then
+            echo "No v* tag for this CI run; skipping GitHub Packages publish."
+            echo "publish=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "publish=true" >> "$GITHUB_OUTPUT"
+      - name: Verify tag matches package version
+        if: steps.tag.outputs.publish == 'true'
+        shell: bash
+        run: |
+          PKG_VERSION="v$(node -p "require('./package.json').version")"
+          if [ "$PKG_VERSION" != "${{ steps.tag.outputs.tag }}" ]; then
+            echo "Tag/version mismatch: expected $PKG_VERSION, got ${{ steps.tag.outputs.tag }}" >&2
+            exit 1
+          fi
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        if: steps.tag.outputs.publish == 'true'
+        with:
+          node-version: 24
           cache: npm
           registry-url: https://npm.pkg.github.com
       - run: npm ci
+        if: steps.tag.outputs.publish == 'true'
       - run: npm run build
+        if: steps.tag.outputs.publish == 'true'
+      - run: npm run check:package
+        if: steps.tag.outputs.publish == 'true'
       - name: Scope name for GitHub Packages
+        if: steps.tag.outputs.publish == 'true'
         run: |
           node -e "
           const fs = require('fs');
@@ -43,5 +90,6 @@ jobs:
           fs.writeFileSync('package.json', JSON.stringify(pkg, null, 2) + '\n');
           "
       - run: npm publish
+        if: steps.tag.outputs.publish == 'true'
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

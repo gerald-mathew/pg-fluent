@@ -293,6 +293,7 @@ async function buildPlan(
   }
   if (req.method === 'GET' || req.method === 'HEAD') {
     await resolveRelationships(req, schemaCache)
+    await resolveOrderRelationships(req, schemaCache)
     await resolveFilterRelationships(req, schemaCache)
     const plan = planRead(req, await readOptionsFor(req, options, schemaCache))
     return { text: plan.text, values: plan.values, dataText: plan.dataText ?? plan.text }
@@ -355,10 +356,19 @@ async function explainResponse(
 
     const isMutation = req.method !== 'GET' && req.method !== 'HEAD'
     const ctx = options.getRouteContext?.(req)
-    const result =
-      analyze && isMutation
-        ? await runAndRollback(options.executor, (tx) => tx.query(text, plan.values))
-        : await options.executor.query(text, plan.values, ctx)
+    let result: QueryResult
+    if (analyze && isMutation) {
+      result = await runAndRollback(options.executor, async (tx) => {
+        if (req.timeoutMs !== undefined) {
+          await tx.query(`SET LOCAL statement_timeout = ${Math.trunc(req.timeoutMs!)}`)
+        }
+        return queryWithSignal(tx, ctx, req.signal, text, plan.values)
+      })
+    } else {
+      // `.timeout()` needs a transaction for `SET LOCAL`, so route through the
+      // shared runner rather than issuing the query directly on the pool.
+      result = await runStatement(options, req, text, plan.values)
+    }
 
     let body: string
     if (format === 'JSON') {
@@ -383,6 +393,43 @@ async function explainResponse(
 }
 
 /**
+ * Build the signal passed to a streaming executor. When a timeout is set, a
+ * linked controller aborts after `timeoutMs` and also forwards the request
+ * signal. Without a timeout the request signal is passed through unchanged.
+ */
+function streamAbort(
+  signal: AbortSignal | undefined,
+  timeoutMs: number | undefined
+): { signal: AbortSignal | undefined; timedOut: () => boolean; dispose: () => void } {
+  if (timeoutMs === undefined) {
+    return { signal, timedOut: () => false, dispose: () => {} }
+  }
+  const controller = new AbortController()
+  let timedOut = false
+  const onAbort = (): void => controller.abort(signal?.reason)
+  if (signal?.aborted) {
+    controller.abort(signal.reason)
+  } else {
+    signal?.addEventListener('abort', onAbort, { once: true })
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined
+  if (!controller.signal.aborted) {
+    timer = setTimeout(() => {
+      timedOut = true
+      controller.abort(new PgFluentError('PGFLUENT_TIMEOUT', 'The request timed out'))
+    }, Math.max(0, Math.trunc(timeoutMs)))
+  }
+  return {
+    signal: controller.signal,
+    timedOut: () => timedOut,
+    dispose() {
+      if (timer !== undefined) clearTimeout(timer)
+      signal?.removeEventListener('abort', onAbort)
+    },
+  }
+}
+
+/**
  * Stream one JSON-encoded row per chunk from a server-side cursor. The body
  * is newline-delimited JSON; each `__pgfl_row` value is already a JSON string,
  * so it is passed through verbatim.
@@ -391,7 +438,9 @@ function streamResponse(
   executor: Executor,
   ctx: RouteContext | undefined,
   text: string,
-  values: unknown[]
+  values: unknown[],
+  signal?: AbortSignal,
+  timeoutMs?: number
 ): Response {
   if (typeof executor.stream !== 'function') {
     return buildErrorResponse(
@@ -401,7 +450,8 @@ function streamResponse(
       )
     )
   }
-  const generator = executor.stream(text, values, ctx)
+  const abort = streamAbort(signal, timeoutMs)
+  const generator = executor.stream(text, values, ctx, abort.signal)
   const encoder = new TextEncoder()
   const body = new ReadableStream<Uint8Array>({
     async start(controller) {
@@ -412,10 +462,17 @@ function streamResponse(
         }
         controller.close()
       } catch (err) {
-        controller.error(err)
+        controller.error(
+          abort.timedOut()
+            ? new PgFluentError('PGFLUENT_TIMEOUT', 'The request timed out', { cause: err })
+            : err
+        )
+      } finally {
+        abort.dispose()
       }
     },
     async cancel() {
+      abort.dispose()
       try {
         await generator.return?.(undefined)
       } catch {
@@ -491,7 +548,9 @@ export function createFetchAdapter(options: AdapterOptions): typeof fetch {
             options.executor,
             options.getRouteContext?.(req),
             streamPlan.text,
-            streamPlan.values
+            streamPlan.values,
+            req.signal,
+            req.timeoutMs
           )
         }
         const plan = planRead(req, await readOptionsFor(req, options, schemaCache))
@@ -513,12 +572,22 @@ export function createFetchAdapter(options: AdapterOptions): typeof fetch {
       })
       if (process.env['PGFLUENT_DEBUG']) {
         process.stderr.write(`[pg-fluent] ${plan.text}\n`)
-        process.stderr.write(`[pg-fluent] values=${JSON.stringify(plan.values)}\n`)
       }
 
       if (req.rollback || req.maxAffected !== undefined) {
         const run = async (tx: Executor): Promise<Response> => {
-          const execute = (): Promise<QueryResult> => tx.query(plan.text, plan.values)
+          const execute = async (): Promise<QueryResult> => {
+            if (req.timeoutMs !== undefined) {
+              await tx.query(`SET LOCAL statement_timeout = ${Math.trunc(req.timeoutMs!)}`)
+            }
+            return queryWithSignal(
+              tx,
+              options.getRouteContext?.(req),
+              req.signal,
+              plan.text,
+              plan.values
+            )
+          }
           const result = options.instrument
             ? await options.instrument.run(
                 {

@@ -88,7 +88,8 @@ export interface Executor {
   stream?(
     text: string,
     values?: unknown[],
-    ctx?: RouteContext
+    ctx?: RouteContext,
+    signal?: AbortSignal
   ): AsyncGenerator<Record<string, unknown>>
 }
 
@@ -119,8 +120,8 @@ export async function runAndRollback<T>(
 
 /** Structural view of the `pg` client fields used for cancellation. */
 interface CancelableClient {
-  activeQuery?: unknown
-  cancel?: (client: unknown, query: unknown) => void
+  processID?: number
+  connectionParameters?: Record<string, unknown>
 }
 
 function abortedError(cause?: unknown): PgFluentError {
@@ -207,29 +208,73 @@ export class PgClientExecutor implements Executor {
     }
   }
 
-  async *stream(text: string, values?: unknown[]): AsyncGenerator<Record<string, unknown>> {
+  async *stream(
+    text: string,
+    values?: unknown[],
+    _ctx?: RouteContext,
+    signal?: AbortSignal
+  ): AsyncGenerator<Record<string, unknown>> {
+    if (signal?.aborted) throw abortedError()
     const client = this.client as any
     const cursor = new Cursor(text, values || [])
+    const onAbort = (): void => {
+      try {
+        const pid = (client as CancelableClient).processID
+        if (typeof pid === 'number') cancelBackend(client, pid)
+      } catch {
+        // Best-effort cancel; the read below also rejects on abort.
+      }
+    }
+    signal?.addEventListener('abort', onAbort, { once: true })
     try {
+      if (signal?.aborted) throw abortedError()
       client.query(cursor)
       while (true) {
+        if (signal?.aborted) throw abortedError()
         const rows = await new Promise<Record<string, unknown>[]>((resolve, reject) => {
+          let settled = false
+          const settle = (fn: () => void): void => {
+            if (settled) return
+            settled = true
+            signal?.removeEventListener('abort', abortRead)
+            fn()
+          }
+          const abortRead = (): void => settle(() => reject(abortedError()))
+          signal?.addEventListener('abort', abortRead, { once: true })
           cursor.read(100, (err: any, r: any) => {
-            if (err) return reject(err)
-            resolve(r || [])
+            settle(() => {
+              if (err) reject(err)
+              else resolve(r || [])
+            })
           })
         })
         if (rows.length === 0) break
         for (const row of rows) {
+          if (signal?.aborted) throw abortedError()
           yield row as Record<string, unknown>
         }
       }
+    } catch (err) {
+      if (signal?.aborted) {
+        if (err instanceof PgFluentError && err.code === 'PGFLUENT_ABORTED') throw err
+        throw abortedError(err)
+      }
+      throw err
     } finally {
-      // Ensure cursor is closed even if the generator is abandoned or throws
+      signal?.removeEventListener('abort', onAbort)
+      // Ensure cursor is closed even if the generator is abandoned or throws.
       try {
         cursor.close(() => {})
       } catch {
         // Best-effort cleanup
+      }
+      if (signal?.aborted) {
+        // The connection may be mid-protocol after a cancel; never reuse it.
+        releaseConnection(
+          this.client,
+          this.releaseGuard,
+          new Error('pg-fluent: connection destroyed after abort')
+        )
       }
     }
   }
@@ -240,12 +285,11 @@ export class PgClientExecutor implements Executor {
     signal: AbortSignal
   ): Promise<QueryResult> {
     if (signal.aborted) throw abortedError()
-    const client = this.client as unknown as CancelableClient
+    const client = this.client as unknown as CancelableClient & Pick<PoolClient, 'query'>
     const onAbort = (): void => {
       try {
-        if (client.activeQuery !== undefined && typeof client.cancel === 'function') {
-          client.cancel(client, client.activeQuery)
-        }
+        const pid = client.processID
+        if (typeof pid === 'number') cancelBackend(client as unknown as PoolClient, pid)
       } catch {
         // Best-effort cancel; the query may already be settling.
       }
@@ -279,6 +323,9 @@ export class PgClientExecutor implements Executor {
       await this.client.query(root ? 'COMMIT' : `RELEASE SAVEPOINT ${savepoint}`)
       return value
     } catch (err) {
+      // A failed rollback already destroyed the connection; a further rollback
+      // attempt would only cascade and mask the original error.
+      if (this.releaseGuard.released) throw err
       try {
         await this.client.query(root ? 'ROLLBACK' : `ROLLBACK TO SAVEPOINT ${savepoint}`)
       } catch (rollbackErr) {
@@ -320,23 +367,41 @@ export class PgExecutor implements Executor {
     }
   }
 
-  async *stream(text: string, values?: unknown[]): AsyncGenerator<Record<string, unknown>> {
+  async *stream(
+    text: string,
+    values?: unknown[],
+    ctx?: RouteContext,
+    signal?: AbortSignal
+  ): AsyncGenerator<Record<string, unknown>> {
+    if (signal?.aborted) throw abortedError()
     const source = this.source as { connect?: Pool['connect'] }
     if (typeof source.connect === 'function') {
       const pool = this.source as Pool
       const client = await pool.connect()
       const releaseGuard: ReleaseGuard = { released: false }
+      if (signal?.aborted) {
+        releaseConnection(
+          client,
+          releaseGuard,
+          new Error('pg-fluent: connection destroyed after abort')
+        )
+        throw abortedError()
+      }
       try {
         const executor = new PgClientExecutor(client, 0, releaseGuard)
-        for await (const row of executor.stream!(text, values)) {
+        for await (const row of executor.stream(text, values, ctx, signal)) {
           yield row
         }
       } finally {
-        releaseConnection(client, releaseGuard)
+        releaseConnection(
+          client,
+          releaseGuard,
+          signal?.aborted ? new Error('pg-fluent: connection destroyed after abort') : undefined
+        )
       }
     } else {
       const executor = new PgClientExecutor(this.source as PoolClient)
-      for await (const row of executor.stream!(text, values)) {
+      for await (const row of executor.stream(text, values, ctx, signal)) {
         yield row
       }
     }
@@ -355,6 +420,14 @@ export class PgExecutor implements Executor {
     const pool = this.source as Pool
     const client = await pool.connect()
     const releaseGuard: ReleaseGuard = { released: false }
+    if (signal.aborted) {
+      releaseConnection(
+        client,
+        releaseGuard,
+        new Error('pg-fluent: connection destroyed after abort')
+      )
+      throw abortedError()
+    }
     const pid = (client as unknown as { processID?: number | null }).processID
     let aborted = false
     const onAbort = (): void => {

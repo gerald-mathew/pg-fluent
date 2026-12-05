@@ -5,8 +5,8 @@ a change merged.
 
 ## Prerequisites
 
-- Node.js 22+
-- A PostgreSQL 15+ server for integration tests
+- Node.js 22+ (CI tests 22, 24, 26)
+- A PostgreSQL 15+ server for integration tests (CI tests 15–19)
 
 ## Setup
 

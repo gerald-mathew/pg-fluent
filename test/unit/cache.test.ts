@@ -111,6 +111,57 @@ describe('SchemaCache.refresh', () => {
     expect(query).toHaveBeenCalledTimes(1)
   })
 
+  it('returns undefined when the table disappears before the primary-key lookup', async () => {
+    let call = 0
+    const query = vi.fn(async (_text: string) => {
+      call++
+      if (call === 1) {
+        return {
+          rows: [
+            {
+              name: 'id',
+              has_default: true,
+              default_expr: null,
+              generated: false,
+              identity: true,
+              nullable: false,
+            },
+          ],
+          rowCount: 1,
+        } satisfies QueryResult
+      }
+      throw Object.assign(new Error('relation "public.todos" does not exist'), { code: '42P01' })
+    })
+    const cache = new SchemaCache({ query } as unknown as Executor)
+    await expect(cache.getTable('public', 'todos')).resolves.toBeUndefined()
+    expect(query).toHaveBeenCalledTimes(2)
+  })
+
+  it('rethrows non-relation errors from the primary-key lookup', async () => {
+    let call = 0
+    const query = vi.fn(async (_text: string) => {
+      call++
+      if (call === 1) {
+        return {
+          rows: [
+            {
+              name: 'id',
+              has_default: true,
+              default_expr: null,
+              generated: false,
+              identity: true,
+              nullable: false,
+            },
+          ],
+          rowCount: 1,
+        } satisfies QueryResult
+      }
+      throw Object.assign(new Error('syntax error'), { code: '42601' })
+    })
+    const cache = new SchemaCache({ query } as unknown as Executor)
+    await expect(cache.getTable('public', 'todos')).rejects.toThrow('syntax error')
+  })
+
   it('excludes OUT parameters from callable function arguments', async () => {
     const query = vi.fn(async (text: string) => {
       if (/FROM\s+pg_catalog\.pg_proc\b/.test(text)) {

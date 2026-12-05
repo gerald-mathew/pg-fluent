@@ -135,6 +135,40 @@ describe('embed relationship resolution', () => {
     expect(plan.text).toContain('"pgfl_f2"."body" = $1')
     expect(plan.values).toEqual(['hello'])
   })
+
+  it('resolves nested relations inside an embed-level logical filter', async () => {
+    const request = req(
+      'users?select=id,posts(title,comments(body))&posts.or=(comments.body.eq.hello,title.eq.x)'
+    )
+    const cache = cacheWith({
+      users: [fk('posts', ['user_id'], 'users', ['id'])],
+      posts: [fk('comments', ['post_id'], 'posts', ['id'])],
+    })
+    await resolveRelationships(request, cache)
+    await resolveFilterRelationships(request, cache)
+    const plan = planRead(request, { maxRows: 1000 })
+
+    // `comments` is relative to the embedded `posts` table, so the EXISTS must
+    // join back to the posts embed alias, not the base table.
+    expect(plan.text).toContain('FROM "public"."comments" AS "pgfl_f"')
+    expect(plan.text).toContain('"pgfl_e1"."id" = "pgfl_f"."post_id"')
+    expect(plan.text).toContain('"pgfl_f"."body" = $1')
+    expect(plan.text).toContain('"pgfl_e1"."title" = $2')
+    expect(plan.values).toEqual(['hello', 'x'])
+  })
+
+  it('rejects non-count star aggregates inside embeds', () => {
+    const request = req('users?select=id,posts(sum(*))')
+    const embed = request.select.find((i) => i.kind === 'embed')
+    if (!embed || embed.kind !== 'embed') throw new Error('expected an embed')
+    embed.relationship = {
+      kind: 'to-many',
+      table: { schema: 'public', name: 'posts' },
+      baseColumns: ['id'],
+      relationColumns: ['user_id'],
+    }
+    expect(() => planRead(request, { maxRows: 1000 })).toThrowError(/Aggregate sum\(\*\) requires a column/)
+  })
 })
 
 describe('write planner edge cases', () => {

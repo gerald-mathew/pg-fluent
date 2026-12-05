@@ -1,4 +1,5 @@
 import type { QueryResult } from '../exec/executor.js'
+import { redactSecrets } from '../errors/redact.js'
 
 export type QueryOperation = 'select' | 'insert' | 'update' | 'delete' | 'rpc' | 'exec'
 
@@ -94,20 +95,25 @@ export class Instrument {
     try {
       const result = await fn()
       const durationMs = performance.now() - started
-      await span?.end()
+      await this.endSpan(span)
       const rowCount = info.count ? info.count(result) : result.rowCount
       this.emit(info, durationMs, rowCount, undefined, (result as { attempts?: number }).attempts ?? 1)
       return result
     } catch (err) {
       const durationMs = performance.now() - started
       if (span) {
-        span.recordException(err)
-        span.setStatus({ code: OTEL_SPAN_STATUS_ERROR, message: errorMessage(err) })
-        await span.end()
+        try { span.recordException(err) } catch {}
+        try { span.setStatus({ code: OTEL_SPAN_STATUS_ERROR, message: errorMessage(err) }) } catch {}
+        await this.endSpan(span)
       }
       this.emit(info, durationMs, null, err, (err as { attempts?: number }).attempts ?? 1)
       throw err
     }
+  }
+
+  private async endSpan(span: SpanLike | undefined): Promise<void> {
+    if (!span) return
+    try { await span.end() } catch {}
   }
 
   private emit(
@@ -133,7 +139,11 @@ export class Instrument {
     if (this.options.logParams && info.params) {
       event.params = redactParams(info.params, this.options.redactColumns) as unknown[]
     }
-    this.options.onQuery?.(event)
+    try {
+      this.options.onQuery?.(event)
+    } catch {
+      // Observability hooks must not break query execution.
+    }
     const logger = this.options.logger
     if (!logger) return
     const meta: Record<string, unknown> = {
@@ -148,25 +158,35 @@ export class Instrument {
       retried: attempts > 1,
     }
     if (this.options.logParams) meta['params'] = event.params
-    if (error !== undefined && error !== null) {
-      logger.error(`pg-fluent ${info.operation} failed`, { ...meta, error: errorMessage(error) })
-    } else {
-      logger.debug(`pg-fluent ${info.operation}`, meta)
+    try {
+      if (error !== undefined && error !== null) {
+        logger.error(`pg-fluent ${info.operation} failed`, { ...meta, error: errorMessage(error) })
+      } else {
+        logger.debug(`pg-fluent ${info.operation}`, meta)
+      }
+    } catch {
+      // Logging hooks must not break query execution.
     }
   }
 
   private async startSpan(info: QueryInfo): Promise<SpanLike | undefined> {
     if (!this.options.telemetry) return undefined
-    const otel = await this.loadOtel()
-    if (!otel) return undefined
-    const tracer = otel.trace.getTracer('pg-fluent')
-    const span = tracer.startSpan(`pg-fluent ${info.operation} ${info.table}`)
-    span.setAttribute('db.system', 'postgresql')
-    span.setAttribute('db.operation.name', info.operation)
-    span.setAttribute('db.namespace', info.schema)
-    span.setAttribute('db.collection.name', info.table)
-    if (this.options.logParams) span.setAttribute('db.query.text', info.queryText)
-    return span
+    try {
+      const otel = await this.loadOtel()
+      if (!otel) return undefined
+      const tracer = otel.trace.getTracer('pg-fluent')
+      const span = tracer.startSpan(`pg-fluent ${info.operation} ${info.table}`)
+      try { span.setAttribute('db.system', 'postgresql') } catch {}
+      try { span.setAttribute('db.operation.name', info.operation) } catch {}
+      try { span.setAttribute('db.namespace', info.schema) } catch {}
+      try { span.setAttribute('db.collection.name', info.table) } catch {}
+      if (this.options.logParams) {
+        try { span.setAttribute('db.query.text', info.queryText) } catch {}
+      }
+      return span
+    } catch {
+      return undefined
+    }
   }
 
   private async loadOtel(): Promise<OtelApi | null> {
@@ -188,5 +208,6 @@ interface OtelApi {
 }
 
 function errorMessage(err: unknown): string {
-  return err instanceof Error ? err.message : String(err)
+  const message = err instanceof Error ? err.message : String(err)
+  return redactSecrets(message)
 }

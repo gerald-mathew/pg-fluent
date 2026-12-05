@@ -11,7 +11,10 @@ export interface SingleConnectionConfig {
   ssl?: pg.PoolConfig['ssl']
   pool?: pg.Pool | (pg.PoolConfig & PoolOptions)
   statementTimeoutMs?: number | null
-  /** Enable read-replica routing for this connection. */
+  /**
+   * Read replicas for this connection. When provided, reads may be routed to
+   * replicas while writes/transactions/volatile operations stay on the primary.
+   */
   replicas?: ReplicaConfig[]
 }
 

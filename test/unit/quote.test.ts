@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { quoteCast, quoteIdent, quoteQualified } from '../../src/sql/quote.js'
+import { quoteCast, quoteIdent, quoteLiteral, quoteQualified } from '../../src/sql/quote.js'
 import { PgFluentError } from '../../src/errors/index.js'
 
 describe('quoteIdent', () => {
@@ -17,6 +17,14 @@ describe('quoteIdent', () => {
 
   it('qualifies schema and name', () => {
     expect(quoteQualified('public', 'users')).toBe('"public"."users"')
+  })
+})
+
+describe('quoteLiteral', () => {
+  it('uses an escape string so backslashes are safe', () => {
+    expect(quoteLiteral('plain')).toBe("E'plain'")
+    expect(quoteLiteral("a\\b'c")).toBe("E'a\\\\b''c'")
+    expect(quoteLiteral('\\')).toBe("E'\\\\'")
   })
 })
 

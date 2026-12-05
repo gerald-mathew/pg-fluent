@@ -175,12 +175,19 @@ export function isUnsafeSqlAllowed(): boolean {
   return allowUnsafeSql
 }
 
+/**
+ * Execute raw SQL. Parameterless text requires an explicit opt-in: either the
+ * per-call `allowParameterlessUnsafe` flag (used by `db.unsafe()`) or the
+ * legacy global `setAllowUnsafeSql(true)`. Calls that bind values are the
+ * library's normal programmatic path and stay unguarded.
+ */
 export function runUnsafe<T = Record<string, unknown>>(
   executor: Executor,
   text: string,
-  params: readonly unknown[] = []
+  params: readonly unknown[] = [],
+  allowParameterlessUnsafe = false
 ): Promise<RawResult<T>> {
-  if (!allowUnsafeSql && params.length === 0) {
+  if (!allowParameterlessUnsafe && !allowUnsafeSql && params.length === 0) {
     throw new PgFluentError(
       'PGFLUENT_INVALID_QUERY',
       'runUnsafe() requires opt-in via setAllowUnsafeSql(true) for raw SQL text with no bound parameters.',

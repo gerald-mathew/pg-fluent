@@ -185,4 +185,10 @@ export interface ParsedRequest {
    * paths such as `posts.comments`), keyed by the dotted relation path.
    */
   filterRelationshipChains?: Map<string, ResolvedRelationship[]>
+  /**
+   * Relationship chains for relations referenced inside embedded logical
+   * filters (e.g. `posts.or=(comments.body.eq.x,title.eq.y)`), keyed by the
+   * embed path plus the relation path relative to the embed's table.
+   */
+  embedFilterRelationshipChains?: Map<string, ResolvedRelationship[]>
 }

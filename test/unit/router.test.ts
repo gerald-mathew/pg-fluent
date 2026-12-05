@@ -96,4 +96,77 @@ describe('RoutingExecutor', () => {
     await expect(routing.query('SELECT nope', [], {})).rejects.toThrow('undefined_column')
     expect(primary.calls).toHaveLength(0)
   })
+
+  it('falls back to the primary stream when a replica fails before yielding', async () => {
+    const primary = recording('primary')
+    const replica = recording('replica')
+    let replicaStreams = 0
+    // eslint-disable-next-line require-yield -- throws before first yield to simulate pre-yield connection failure
+    replica.executor.stream = async function* () {
+      replicaStreams++
+      throw CONNECTION_ERROR
+    }
+    let primaryStreams = 0
+    primary.executor.stream = async function* () {
+      primaryStreams++
+      yield { n: 1 }
+    }
+    const routing = new RoutingExecutor({ primary: primary.executor, replicas: [replica.executor] })
+
+    const rows: unknown[] = []
+    for await (const row of routing.stream('SELECT 1', [], {})) rows.push(row)
+    expect(rows).toEqual([{ n: 1 }])
+    expect(replicaStreams).toBe(1)
+    expect(primaryStreams).toBe(1)
+
+    // The replica is cooling down; the next stream skips it.
+    const next: unknown[] = []
+    for await (const row of routing.stream('SELECT 2', [], {})) next.push(row)
+    expect(next).toEqual([{ n: 1 }])
+    expect(replicaStreams).toBe(1)
+    expect(primaryStreams).toBe(2)
+  })
+
+  it('passes the abort signal to replica and primary fallback streams', async () => {
+    const primary = recording('primary')
+    const replica = recording('replica')
+    const signals: Array<AbortSignal | undefined> = []
+    // eslint-disable-next-line require-yield -- throws before first yield to simulate pre-yield connection failure
+    replica.executor.stream = async function* (_text, _values, _ctx, signal) {
+      signals.push(signal)
+      throw CONNECTION_ERROR
+    }
+    primary.executor.stream = async function* (_text, _values, _ctx, signal) {
+      signals.push(signal)
+      yield { n: 1 }
+    }
+    const routing = new RoutingExecutor({ primary: primary.executor, replicas: [replica.executor] })
+    const controller = new AbortController()
+
+    const rows: unknown[] = []
+    for await (const row of routing.stream('SELECT 1', [], {}, controller.signal)) rows.push(row)
+
+    expect(rows).toEqual([{ n: 1 }])
+    expect(signals).toEqual([controller.signal, controller.signal])
+  })
+
+  it('refreshes the read-your-writes window after a transaction', async () => {
+    const primary = recording('primary')
+    const replica = recording('replica')
+    const routing = new RoutingExecutor({
+      primary: primary.executor,
+      replicas: [replica.executor],
+      readYourWritesMs: 10_000,
+    })
+
+    await routing.query('SELECT 0', [], {})
+    expect(replica.calls).toHaveLength(1)
+
+    const value = await routing.transaction(async () => 42)
+    expect(value).toBe(42)
+
+    await routing.query('SELECT 1', [], {})
+    expect(primary.calls.map((call) => call.text)).toEqual(['SELECT 1'])
+    expect(replica.calls).toHaveLength(1)
+  })
 })

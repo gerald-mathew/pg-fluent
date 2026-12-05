@@ -56,9 +56,13 @@ export function quoteCast(type: string): string {
  * Quote a string as a SQL literal. Used only for values that PostgreSQL cannot
  * receive as bind parameters (e.g. `IS NULL` / boolean keywords). Never used
  * for general filter values, which are always bound.
+ *
+ * Uses the `E'...'` escape-string form and escapes both backslashes and single
+ * quotes, so the result is safe regardless of `standard_conforming_strings`.
+ * E-strings are always accepted by PostgreSQL, including when the setting is on.
  */
 export function quoteLiteral(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`
+  return `E'${value.replace(/\\/g, '\\\\').replace(/'/g, "''")}'`
 }
 
 /** Ensure a string is safe to place inside an error message. */

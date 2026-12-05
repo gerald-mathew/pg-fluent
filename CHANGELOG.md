@@ -2,6 +2,31 @@
 
 Notable changes to pg-fluent. Releases before 0.2.0 predate this file.
 
+## 0.5.0 - 2026-12-05
+
+### Breaking
+
+- Error `details`/`hint` now use `null` when absent (PostgREST-compatible wire shape) instead of empty strings.
+- `Executor.stream()` accepts an optional `AbortSignal` parameter (custom executor implementations must update their signature).
+- `@opentelemetry/api` peer range widened to `^1.9.0`.
+
+### Added
+
+- Streaming reads now honor request abort/timeout signals.
+- Read replicas can be configured on single/top-level connection configs (`replicas`).
+- GitHub Packages mirror publish is gated on successful CI and verifies tag/version.
+- Gen-types supports overloaded RPC signatures and aligns OUT/INOUT arguments.
+
+### Fixed
+
+- SQL injection hardening for COPY table identifiers; COPY now destroys pooled connections on non-completed failures and closes async iterators.
+- Classified-shaped errors are redacted before responses; observability/log hooks are fail-safe and redact error messages.
+- Planner/parser fixes: `isdistinct` null/boolean handling, plan-only related-order resolution, generated-column rejection for simple insert/PATCH, dotted JSON-path order parsing, and non-count `*` aggregate rejection.
+- Adapter/exec fixes: abort checks after pool connect, timeout/abort for max-affected/`tx=rollback`/EXPLAIN paths, safer savepoint rollback handling, and per-call `db.unsafe()` opt-in (no global guard mutation).
+- Router/listen/schema fixes: stream replica failover, read-your-writes refresh after transactions, subscribe/listen connect-failure handling, stop/connect race hardening, schema PK TOCTOU handling.
+- Response fixes: counted PATCH/DELETE minimal `Content-Range`, CSV/GeoJSON non-array body guard, CSV formula neutralization on export, and missing HTTP status text mappings.
+- CLI/gen-types fixes: redacted connection-string errors, unique-index one-to-one detection ignores partial/include-only indexes.
+
 ## 0.4.2 - 2026-12-05
 
 ### Added

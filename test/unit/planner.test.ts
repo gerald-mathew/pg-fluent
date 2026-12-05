@@ -208,6 +208,18 @@ describe('filter SQL rendering', () => {
     expect(where('a=is.not_null').text).toBe('"t"."a" IS NOT NULL')
   })
 
+  it('maps isdistinct null/true/false/unknown to SQL keywords', () => {
+    expect(where('a=isdistinct.null').text).toBe('"t"."a" IS DISTINCT FROM NULL')
+    expect(where('a=isdistinct.true').text).toBe('"t"."a" IS DISTINCT FROM TRUE')
+    expect(where('a=isdistinct.false').text).toBe('"t"."a" IS DISTINCT FROM FALSE')
+    expect(where('a=isdistinct.unknown').text).toBe('"t"."a" IS DISTINCT FROM UNKNOWN')
+    expect(where('a=isdistinct.null').values).toEqual([])
+    // non-keyword values remain bound
+    const bound = where('a=isdistinct.1')
+    expect(bound.text).toBe('"t"."a" IS DISTINCT FROM $1')
+    expect(bound.values).toEqual(['1'])
+  })
+
   it('treats eq.null / neq.null as string comparison, use is.null for IS NULL', () => {
     expect(where('a=eq.null').text).toBe('"t"."a" = $1')
     expect(where('a=neq.null').text).toBe('"t"."a" <> $1')
@@ -300,5 +312,72 @@ describe('planWrite', () => {
     await expect(
       planWrite(req, { allowUnfilteredMutations: false, schemaCache: mockCache })
     ).rejects.toMatchObject({ code: 'PGRST204' })
+  })
+
+  it('rejects generated columns in simple insert', async () => {
+    const genTable = {
+      ...tableInfo,
+      columns: [
+        ...tableInfo.columns,
+        { name: 'full', hasDefault: false, generated: true, identity: false, nullable: false, defaultExpr: null },
+      ],
+    }
+    const cache = { getTable: async () => genTable } as unknown as SchemaCache
+    const { req } = plan('todos', 'POST', JSON.stringify({ task: 'x', full: 'nope' }))
+    await expect(planWrite(req, { allowUnfilteredMutations: false, schemaCache: cache })).rejects.toMatchObject({
+      code: 'PGRST204',
+      message: expect.stringContaining('generated column'),
+    })
+  })
+
+  it('rejects generated columns in PATCH update', async () => {
+    const genTable = {
+      ...tableInfo,
+      columns: [
+        ...tableInfo.columns,
+        { name: 'full', hasDefault: false, generated: true, identity: false, nullable: false, defaultExpr: null },
+      ],
+    }
+    const cache = { getTable: async () => genTable } as unknown as SchemaCache
+    const { req } = plan('todos?id=eq.1', 'PATCH', JSON.stringify({ full: 'nope' }))
+    await expect(planWrite(req, { allowUnfilteredMutations: false, schemaCache: cache })).rejects.toMatchObject({
+      code: 'PGRST204',
+      message: expect.stringContaining('generated column'),
+    })
+  })
+
+  it('emits Content-Range for minimal PATCH and DELETE when count is requested', async () => {
+    const cases: Array<[string, string, string | undefined]> = [
+      ['POST', 'todos', JSON.stringify({ task: 'x' })],
+      ['PATCH', 'todos?id=eq.1', JSON.stringify({ task: 'x' })],
+      ['DELETE', 'todos?id=eq.1', undefined],
+    ]
+    for (const [method, url, body] of cases) {
+      const { req } = plan(url, method, body, { prefer: 'return=minimal,count=exact' })
+      const p = await planWrite(req, { allowUnfilteredMutations: false, schemaCache: mockCache })
+      const res = p.respond({ rows: [], rowCount: 2 })
+      expect(res.status).toBe(method === 'POST' ? 201 : 204)
+      expect(res.headers.get('Content-Range')).toBe('*/2')
+    }
+  })
+
+  it('omits Content-Range for minimal responses when count is not requested', async () => {
+    const { req } = plan('todos?id=eq.1', 'PATCH', JSON.stringify({ task: 'x' }), {
+      prefer: 'return=minimal',
+    })
+    const p = await planWrite(req, { allowUnfilteredMutations: false, schemaCache: mockCache })
+    const res = p.respond({ rows: [], rowCount: 2 })
+    expect(res.headers.get('Content-Range')).toBeNull()
+  })
+
+  it('uses an empty hint consistently for PGRST116 responses', async () => {
+    const { req } = plan('todos?id=eq.1', 'PATCH', JSON.stringify({ task: 'x' }), {
+      prefer: 'return=representation',
+      accept: 'application/vnd.pgrst.object+json',
+    })
+    const p = await planWrite(req, { allowUnfilteredMutations: false, schemaCache: mockCache })
+    const res = p.respond({ rows: [{ __pgfl_returned: 0, __pgfl_body: '[]' }], rowCount: 1 })
+    expect(res.status).toBe(406)
+    await expect(res.json()).resolves.toMatchObject({ code: 'PGRST116', hint: null })
   })
 })

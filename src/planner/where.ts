@@ -19,6 +19,15 @@ const IS_KEYWORDS: Readonly<Record<string, string>> = {
   not_null: 'NOT NULL',
 }
 
+// IS DISTINCT FROM accepts the same boolean/null keywords as IS, but NOT NULL
+// is not a valid RHS for IS DISTINCT FROM.
+const IS_DISTINCT_KEYWORDS: Readonly<Record<string, string>> = {
+  null: 'NULL',
+  true: 'TRUE',
+  false: 'FALSE',
+  unknown: 'UNKNOWN',
+}
+
 function invalid(message: string): PgFluentError {
   return new PgFluentError('PGFLUENT_INVALID_QUERY', message)
 }
@@ -63,9 +72,13 @@ function renderCondition(cond: FilterCondition, bag: ParamBag, alias: string): s
       expr = `${col} IS ${keyword}`
       break
     }
-    case 'isdistinct':
-      expr = `${col} IS DISTINCT FROM ${bag.add(cond.value)}`
+    case 'isdistinct': {
+      const keyword = IS_DISTINCT_KEYWORDS[cond.value.toLowerCase()]
+      expr = keyword
+        ? `${col} IS DISTINCT FROM ${keyword}`
+        : `${col} IS DISTINCT FROM ${bag.add(cond.value)}`
       break
+    }
     case 'in': {
       const list = parseListLiteral(cond.value)
       if (list.length === 0) expr = 'FALSE'
@@ -117,6 +130,13 @@ function renderCondition(cond: FilterCondition, bag: ParamBag, alias: string): s
   return cond.negated ? `NOT (${expr})` : expr
 }
 
+/**
+ * PostgREST-compatible LIKE/ILIKE pattern handling: `*` is translated to the
+ * SQL wildcard `%` as a convenience, while user-supplied `%` and `_` are passed
+ * through unchanged and keep their wildcard meaning. This is intentional (it
+ * matches PostgREST); do not escape them here without treating it as a breaking
+ * behavior change.
+ */
 function toLikePattern(value: string): string {
   return value.replace(/\*/g, '%')
 }

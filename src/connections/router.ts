@@ -127,15 +127,20 @@ export class RoutingExecutor implements Executor {
     }
   }
 
-  transaction<T>(fn: (tx: Executor) => Promise<T>, options?: TransactionOptions): Promise<T> {
+  async transaction<T>(fn: (tx: Executor) => Promise<T>, options?: TransactionOptions): Promise<T> {
     // Always route transactions to primary
-    return this.primary.transaction(fn, options)
+    const result = await this.primary.transaction(fn, options)
+    // A committed transaction may have written; force subsequent reads to
+    // primary briefly so read-your-writes consistency is preserved.
+    this.lastWriteTime = Date.now()
+    return result
   }
 
   async *stream(
     text: string,
     values?: unknown[],
-    ctx?: RouteContext
+    ctx?: RouteContext,
+    signal?: AbortSignal
   ): AsyncGenerator<Record<string, unknown>> {
     const exec = this.choose(ctx)
     if (!exec.stream) {
@@ -144,7 +149,36 @@ export class RoutingExecutor implements Executor {
         'Streaming is not supported by the selected executor'
       )
     }
-    yield* exec.stream(text, values)
+    const source = exec.stream(text, values, ctx, signal)
+    let first: IteratorResult<Record<string, unknown>>
+    try {
+      first = await source.next()
+    } catch (err) {
+      // A replica can fail before yielding its first row. Fall back to primary,
+      // matching query()/queryWithSignal(). Errors after the first row cannot
+      // be retried safely without duplicating data.
+      if (this.replicas.length > 0 && exec !== this.primary && isConnectionError(err)) {
+        this.markUnhealthy(exec)
+        try {
+          await source.return(undefined)
+        } catch {
+          // Best-effort cleanup; the primary stream below is authoritative.
+        }
+        const primary = this.primary
+        if (!primary.stream) {
+          throw new PgFluentError(
+            'PGFLUENT_NOT_IMPLEMENTED',
+            'Streaming is not supported by the primary executor'
+          )
+        }
+        yield* primary.stream(text, values, ctx, signal)
+        return
+      }
+      throw err
+    }
+    if (first.done) return
+    yield first.value
+    yield* source
   }
 
   /** Expose underlying executors (used for building named connections). */

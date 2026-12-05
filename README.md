@@ -280,17 +280,31 @@ const { data, error } = await db.copyFrom('events', rows, { columns: ['id', 'kin
 ## LISTEN / NOTIFY
 
 ```ts
-const sub = await db.listen('orders', (payload, meta) => {
-  console.log(meta.channel, payload)
-})
+const sub = await db.listen(
+  'orders',
+  (payload, meta) => {
+    console.log(meta.channel, meta.processId, payload)
+  },
+  {
+    onReconnect: async () => {
+      // re-sync after a reconnect; notifications missed during disconnect are lost
+    },
+  }
+)
 await db.notify('orders', JSON.stringify({ id: 1 })) // pg_notify($1, $2) — parameterized
 await sub.unlisten()
 ```
 
 The listener uses a **dedicated, non-pooled** connection shared across channels and reconnects
-automatically (exponential backoff + jitter, re-`LISTEN` on every channel). It emits
-`connected`/`disconnected`/`reconnecting`/`error` events and never crashes the process on
-connection loss. Channel names are validated as identifiers and payloads are capped at 8000 bytes.
+automatically (exponential backoff + jitter, re-`LISTEN` on every channel). Connection-loss
+errors are handled internally and do not crash the process.
+
+Notes:
+- `listen(channel, callback, options?)` returns `{ channel, unlisten() }`; `callback` receives `(payload, meta)` where `meta` is `{ channel, processId }`.
+- `options.onReconnect` runs after the listener reconnects and re-subscribes channels; use it to re-sync state.
+- Channel names are validated as SQL identifiers (quoted/unquoted, max 63 bytes). Invalid channels/payloads throw `PGFLUENT_INVALID_QUERY`.
+- `notify()` payloads are parameterized and capped at 8000 bytes.
+- `listen()`/`unlisten()` are not available on transaction clients (`copyFrom()` is also unavailable inside transactions).
 
 > **Connection poolers:** LISTEN/NOTIFY is **not compatible with transaction-mode poolers**
 > (e.g. PgBouncer in transaction pooling). Use a session-mode or direct connection.
@@ -342,26 +356,22 @@ domains, views, foreign-key `Relationships`, and functions with resolvable argum
 
 ## Error handling
 
-Results carry an `error` (a `PostgrestError`-shaped object `{ message, details, hint, code }`) plus
-`status`. `code` is the PostgreSQL **SQLSTATE** for database errors, a PostgREST `PGRSTxxx` code
-where an equivalent exists (`PGRST100` parse, `PGRST106` schema not exposed, `PGRST116`
-cardinality, `PGRST200/201` relationship, `PGRST202/203` function, `PGRST204` column), or a library
-code `PGFLUENT_*` (`INVALID_QUERY`, `UNFILTERED_MUTATION`, `ABORTED`, `TIMEOUT`, `CONNECTION`,
+Results carry a `{ data, error, count, status, statusText }` envelope. `error` is a
+`PostgrestError`-shaped object `{ message, details, hint, code }` (or `null` on success);
+`status`/`statusText` are on the envelope, not inside `error`.
+
+`code` is the PostgreSQL **SQLSTATE** for database errors, a PostgREST `PGRSTxxx` code where an
+equivalent exists (`PGRST100` parse, `PGRST106` schema not exposed, `PGRST116` cardinality,
+`PGRST200/201` relationship, `PGRST202/203` function, `PGRST204` column), or a library code
+`PGFLUENT_*` (`INVALID_QUERY`, `UNFILTERED_MUTATION`, `ABORTED`, `TIMEOUT`, `CONNECTION`,
 `POOL_EXHAUSTED`, `CLOSED`).
 
-Result `error` objects carry `{ message, details, hint, code }` plus `status`. `code` is the
-PostgreSQL **SQLSTATE** for database errors, a PostgREST `PGRSTxxx` code where an equivalent exists
-(`PGRST100` parse, `PGRST106` schema not exposed, `PGRST116` cardinality, `PGRST200/201`
-relationship, `PGRST202/203` function, `PGRST204` column), or a library code `PGFLUENT_*`
-(`INVALID_QUERY`, `UNFILTERED_MUTATION`, `ABORTED`, `TIMEOUT`, `CONNECTION`, `POOL_EXHAUSTED`,
-`CLOSED`).
-
 The `error.kind` classification (`validation`, `parse`, `database`, `connection`, `timeout`,
-`aborted` or `internal`) is carried by the library's own error type (`PgFluentError.kind`) and is
-available on the exported `databaseError()` helper, which wraps any Postgres error. Result `error`
-objects (the upstream PostgrestError shape) do not include `kind`. Distinguish clearly between
-**no rows** (success: `data: []`, or `null` for `maybeSingle`), **cardinality** (`PGRST116`),
-**invalid query** and **database failure**.
+`aborted` or `internal`) is carried by the library's own error type (`PgFluentError.kind`) and by
+the exported `databaseError()` helper, which classifies raw Postgres errors. Wire `error` objects
+in query results (the upstream PostgrestError shape) do not include `kind`. Distinguish clearly
+between **no rows** (success: `data: []`, or `null` for `maybeSingle`), **cardinality**
+(`PGRST116`), **invalid query** and **database failure**.
 
 Only idempotent work (reads/HEAD/non-volatile RPC) is retried on transient connection failures, with
 exponential backoff + jitter. Writes are never retried outside an opt-in transaction retry.
@@ -369,9 +379,10 @@ exponential backoff + jitter. Writes are never retried outside an opt-in transac
 ## Observability
 
 Pass a `logger` (`{ debug, info, warn, error }`) and/or an `onQuery(event)` hook receiving
-`{ operation, schema, table, durationMs, rowCount, error?, connection, route, retried }`.
-**Parameter values are never logged** by default; opt in with `logParams: true` and a
-`redactColumns` list.
+`{ operation, schema, table, queryText, params?, durationMs, rowCount, error?, connection, route, retried }`
+(`operation` is one of `select | insert | update | delete | rpc | exec`).
+**Parameter values are never logged** by default; `params` is included only when `logParams: true`
+is set (use `redactColumns` to mask sensitive fields).
 
 With `@opentelemetry/api` installed, set `telemetry: true` for one span per query. When the peer is
 absent there is zero overhead.
@@ -430,7 +441,7 @@ What differs from Supabase/PostgREST:
 
 | pg-fluent | Node | PostgreSQL | `@supabase/postgrest-js` |
 |---|---|---|---|
-| 0.4.x | 22, 24 (26 at LTS) | 15, 16, 17, 18, 19 | pinned exact (see `docs/UPSTREAM.md`) |
+| 0.4.x | 22, 24, 26 | 15, 16, 17, 18, 19 | pinned exact (see `docs/UPSTREAM.md`) |
 
 The pinned `postgrest-js` version is recorded in `docs/UPSTREAM.md`, with the date and reason for
 every bump.

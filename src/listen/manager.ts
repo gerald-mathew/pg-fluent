@@ -151,10 +151,26 @@ export class ListenManager {
     if (this.running && this.client !== null) this.pendingUnlistenAll = false
     try {
       await this.ensureConnected()
+      if (this.stopped) throw closedError()
+      // ensureConnected() schedules background reconnects on failure but does
+      // not throw; a manual subscribe must not report success while offline.
+      if (!this.running || this.client === null) {
+        throw new PgFluentError(
+          'PGFLUENT_CONNECTION',
+          `Failed to connect while subscribing to channel ${channelKey}`
+        )
+      }
       // connect() already re-LISTENs every registered channel (including the
       // first subscription). listenChannel() is idempotent per connection, so
       // this only issues a query for channels that are not registered yet.
-      await this.listenChannel(channelKey)
+      const listening = await this.listenChannel(channelKey)
+      if (!listening) {
+        if (this.stopped) throw closedError()
+        throw new PgFluentError(
+          'PGFLUENT_CONNECTION',
+          `Failed to LISTEN channel ${channelKey}`
+        )
+      }
     } catch (err) {
       const current = this.subscriptions.get(channelKey)
       current?.delete(sub)
@@ -234,6 +250,7 @@ export class ListenManager {
     this.pendingUnlistens.clear()
     this.pendingUnlistenAll = false
     const client = this.client
+    const connecting = this.connecting
     this.client = null
     this.stopPromise = (async () => {
       if (client) {
@@ -241,6 +258,16 @@ export class ListenManager {
           await client.end()
         } catch {
           // Best-effort teardown.
+        }
+      }
+      // Let an in-flight connection attempt observe the stopped/epoch guard and
+      // tear itself down before stop() resolves. Ending the client above aborts
+      // any pending connect/query so this cannot wait forever.
+      if (connecting) {
+        try {
+          await connecting
+        } catch {
+          // Connection errors during teardown are irrelevant.
         }
       }
       // Wait for in-flight notification callbacks instead of leaving them

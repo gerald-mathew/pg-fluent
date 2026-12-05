@@ -88,43 +88,82 @@ async function streamErrorFromResponse(res: Response): Promise<unknown> {
     statusText: res.statusText,
     message: `Streaming request failed (HTTP ${res.status})`,
     details: '',
-    hint: '',
+    hint: null,
     code: '',
   }
+}
+
+interface BodyReader {
+  read(): Promise<{ done: boolean; value?: Uint8Array }>
+  cancel(reason?: unknown): Promise<void>
+}
+
+interface BodyIterator {
+  next(): Promise<IteratorResult<Uint8Array>>
+  return?(value?: unknown): Promise<IteratorResult<Uint8Array>>
 }
 
 async function bodyLines(res: Response): Promise<AsyncGenerator<string, void, unknown>> {
   if (res.body === null) {
     return (async function* empty() {})()
   }
-  const reader = res.body as ReadableStream<Uint8Array>
-  const stream = reader[Symbol.asyncIterator]
-    ? (reader as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]()
-    : (reader as any).getReader()
+  const body = res.body as ReadableStream<Uint8Array>
+  // Normalize the two ways a body can be consumed. A byte stream exposes
+  // getReader() (read()/cancel()); some runtimes expose only Symbol.asyncIterator
+  // (next()/return()). A reader has no next(), so the paths must not be mixed.
+  const reader =
+    typeof (body as { getReader?: unknown }).getReader === 'function'
+      ? (body.getReader() as BodyReader)
+      : undefined
+  const iterator = reader
+    ? undefined
+    : ((body as unknown as AsyncIterable<Uint8Array>)[Symbol.asyncIterator]() as BodyIterator)
   const decoder = new TextDecoder()
   let buffer = ''
+  const read = async (): Promise<Uint8Array | null> => {
+    if (reader) {
+      const { done, value } = await reader.read()
+      return done ? null : (value ?? new Uint8Array())
+    }
+    const next = await iterator!.next()
+    return next.done ? null : (next.value ?? new Uint8Array())
+  }
   async function* lines(): AsyncGenerator<string, void, unknown> {
-    for (;;) {
-      const chunk = await readChunk(stream)
-      if (chunk === null) break
-      buffer += decoder.decode(chunk, { stream: true })
-      let idx
-      while ((idx = buffer.indexOf('\n')) !== -1) {
-        const line = buffer.slice(0, idx).trim()
-        buffer = buffer.slice(idx + 1)
-        if (line !== '') yield line
+    try {
+      for (;;) {
+        const chunk = await read()
+        if (chunk === null) break
+        buffer += decoder.decode(chunk, { stream: true })
+        let idx
+        while ((idx = buffer.indexOf('\n')) !== -1) {
+          const line = buffer.slice(0, idx).trim()
+          buffer = buffer.slice(idx + 1)
+          if (line !== '') yield line
+        }
+      }
+      // Flush any bytes held back by stream:true (a multibyte character split
+      // across the final chunk).
+      buffer += decoder.decode()
+      const tail = buffer.trim()
+      if (tail !== '') yield tail
+    } finally {
+      // If the consumer stops early (break/return/throw), release the body.
+      if (reader) {
+        try {
+          await reader.cancel()
+        } catch {
+          // Ignore cancellation errors; the consumer is already done.
+        }
+      } else if (iterator?.return) {
+        try {
+          await iterator.return()
+        } catch {
+          // Ignore cancellation errors; the consumer is already done.
+        }
       }
     }
-    const tail = buffer.trim()
-    if (tail !== '') yield tail
   }
   return lines()
-}
-
-async function readChunk(stream: AsyncIterator<Uint8Array> | any): Promise<Uint8Array | null> {
-  const next = await stream.next()
-  if (next.done) return null
-  return next.value as Uint8Array
 }
 
 function createStream(state: InternalBuilder): PgFluentStream {

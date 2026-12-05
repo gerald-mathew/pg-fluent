@@ -66,11 +66,29 @@ export function buildReadResponse(input: ReadResponseInput): Response {
   }
 
   if (req.mediaType === 'csv') {
-    const rowsArray = body === null ? [] : (JSON.parse(body) as Record<string, unknown>[])
-    body = toCsv(rowsArray, input.columns)
+    const parsed = body === null ? [] : (JSON.parse(body) as unknown)
+    if (!Array.isArray(parsed)) {
+      const err = JSON.stringify({
+        code: 'PGFLUENT_INVALID_QUERY',
+        details: 'CSV responses require a JSON array body',
+        hint: null,
+        message: 'CSV format is not supported for this response shape',
+      })
+      return new Response(err, { status: 406, statusText: 'Not Acceptable', headers: { 'Content-Type': 'application/json; charset=utf-8' } })
+    }
+    body = toCsv(parsed as Record<string, unknown>[], input.columns)
   } else if (req.mediaType === 'geojson') {
-    const rowsArray = body === null ? [] : (JSON.parse(body) as Record<string, unknown>[])
-    body = toGeoJson(rowsArray)
+    const parsed = body === null ? [] : (JSON.parse(body) as unknown)
+    if (!Array.isArray(parsed)) {
+      const err = JSON.stringify({
+        code: 'PGFLUENT_INVALID_QUERY',
+        details: 'GeoJSON responses require a JSON array body',
+        hint: null,
+        message: 'GeoJSON format is not supported for this response shape',
+      })
+      return new Response(err, { status: 406, statusText: 'Not Acceptable', headers: { 'Content-Type': 'application/json; charset=utf-8' } })
+    }
+    body = toGeoJson(parsed as Record<string, unknown>[])
   }
 
   if (req.method === 'HEAD') body = null

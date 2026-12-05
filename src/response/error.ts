@@ -8,6 +8,7 @@ import {
 } from '../errors/index.js'
 
 const STATUS_TEXT: Readonly<Record<number, string>> = {
+  300: 'Multiple Choices',
   400: 'Bad Request',
   401: 'Unauthorized',
   403: 'Forbidden',
@@ -17,11 +18,14 @@ const STATUS_TEXT: Readonly<Record<number, string>> = {
   409: 'Conflict',
   413: 'Payload Too Large',
   415: 'Unsupported Media Type',
+  416: 'Range Not Satisfiable',
   422: 'Unprocessable Entity',
   428: 'Precondition Required',
+  499: 'Client Closed Request',
   500: 'Internal Server Error',
   501: 'Not Implemented',
   503: 'Service Unavailable',
+  504: 'Gateway Timeout',
 }
 
 function isClassified(err: unknown): err is ClassifiedError {
@@ -46,15 +50,36 @@ function isPgError(err: unknown): err is PgDatabaseError {
   )
 }
 
+function redactOptionalString(value: unknown): string | null {
+  if (value === null || value === undefined) return null
+  if (typeof value === 'string') return redactSecrets(value)
+  return redactSecrets(String(value))
+}
+
+function redactRequiredString(value: unknown): string {
+  if (typeof value === 'string') return redactSecrets(value)
+  if (value === null || value === undefined) return ''
+  return redactSecrets(String(value))
+}
+
 export function classifyError(err: unknown): ClassifiedError {
   if (err instanceof PgFluentError) return fromPgFluentError(err)
-  if (isClassified(err)) return err
+  if (isClassified(err)) {
+    return {
+      message: redactRequiredString(err.message),
+      details: redactOptionalString((err as { details?: unknown }).details),
+      hint: redactOptionalString((err as { hint?: unknown }).hint),
+      code: err.code,
+      kind: err.kind,
+      status: err.status,
+    }
+  }
   if (isPgError(err)) return databaseError(err)
   if (err instanceof Error) {
     return {
       message: redactSecrets(err.message),
-      details: '',
-      hint: '',
+      details: null,
+      hint: null,
       code: 'PGFLUENT_INTERNAL',
       kind: 'internal',
       status: 500,
@@ -62,8 +87,8 @@ export function classifyError(err: unknown): ClassifiedError {
   }
   return {
     message: redactSecrets(String(err)),
-    details: '',
-    hint: '',
+    details: null,
+    hint: null,
     code: 'PGFLUENT_INTERNAL',
     kind: 'internal',
     status: 500,

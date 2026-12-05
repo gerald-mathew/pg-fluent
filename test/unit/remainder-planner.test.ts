@@ -70,7 +70,7 @@ describe('remainder planner fixes', () => {
     expect(plan.text).toContain('jsonb_array_elements($1::jsonb)')
     // omitted "done" should not overwrite existing row on conflict
     expect(plan.text).toContain('CASE WHEN EXISTS')
-    expect(plan.text).toContain('i."r" ? \'done\'')
+    expect(plan.text).toContain('i."r" ? E\'done\'')
     expect(plan.text).toContain('THEN excluded."done" ELSE "pgfl_src"."done" END')
   })
 

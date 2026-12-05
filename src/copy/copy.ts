@@ -29,23 +29,25 @@ interface CopyStream {
 }
 
 export function escapeCsvField(value: string): string {
-  // Strip control characters that would corrupt RFC 4180 records, and neutralise
-  // spreadsheet formula prefixes without altering numeric negative values.
+  // Strip control characters that would corrupt RFC 4180 records. Formula
+  // neutralization belongs on CSV export (spreadsheet sink), not COPY import.
   const clean = value.replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, '')
-  const safe = /^[=+@]/.test(clean) ? `'${clean}` : clean
-  if (/["\n\r,]/.test(safe)) {
-    return `"${safe.replace(/"/g, '""')}"`
+  if (/["\n\r,]/.test(clean)) {
+    return `"${clean.replace(/"/g, '""')}"`
   }
-  return safe
+  return clean
 }
 
 export function escapeTextField(value: string): string {
   return value
     .replace(/\\/g, '\\\\')
     .replace(/\0/g, '\\0')
-    .replace(/\t/g, '\\t')
+    .replace(/[\b]/g, '\\b')
+    .replace(/\f/g, '\\f')
     .replace(/\n/g, '\\n')
     .replace(/\r/g, '\\r')
+    .replace(/\t/g, '\\t')
+    .replace(/\v/g, '\\v')
 }
 
 /** Render a COPY option value (e.g. a delimiter) as a safe SQL string literal. */
@@ -78,6 +80,27 @@ export function renderValue(value: unknown): string {
   return String(value)
 }
 
+function unquoteCopyIdentifierPart(part: string): string {
+  if (!(part.startsWith('"') && part.endsWith('"') && part.length >= 2)) return part
+
+  const inner = part.slice(1, -1)
+  let out = ''
+  for (let i = 0; i < inner.length; i++) {
+    const c = inner[i]!
+    if (c === '"') {
+      // Only "" is a valid escaped quote inside a quoted identifier.
+      if (inner[i + 1] !== '"') {
+        throw new PgFluentError('PGFLUENT_INVALID_QUERY', `Invalid COPY table name: ${part}`)
+      }
+      out += '"'
+      i++
+      continue
+    }
+    out += c
+  }
+  return out
+}
+
 /** Parse a possibly schema-qualified table name without breaking quoted dots. */
 export function quotedTableName(table: string): string {
   const parts: string[] = []
@@ -86,6 +109,13 @@ export function quotedTableName(table: string): string {
   for (let i = 0; i < table.length; i++) {
     const c = table[i]!
     if (c === '"') {
+      // Toggle quoted state only for a quote that begins/ends a quoted identifier
+      // or is the first quote of a "" escape pair.
+      if (quoted && table[i + 1] === '"') {
+        current += '""'
+        i++
+        continue
+      }
       quoted = !quoted
       current += c
     } else if (c === '.' && !quoted) {
@@ -99,11 +129,7 @@ export function quotedTableName(table: string): string {
   if (quoted || parts.length > 2 || parts.some((p) => p === '')) {
     throw new PgFluentError('PGFLUENT_INVALID_QUERY', `Invalid COPY table name: ${table}`)
   }
-  return parts
-    .map((p) =>
-      p.startsWith('"') && p.endsWith('"') && p.length >= 2 ? p : quoteIdent(p)
-    )
-    .join('.')
+  return parts.map((p) => quoteIdent(unquoteCopyIdentifierPart(p))).join('.')
 }
 
 export function encodeRows(
@@ -190,6 +216,7 @@ export async function runCopy(
     const client = await pool.connect()
     let copyStream: CopyStream | undefined
     let streamError: Error | undefined
+    let completed = false
     try {
       const target = quotedTableName(table)
       const header = `(${columns.map((c) => quoteIdent(c)).join(', ')})`
@@ -231,23 +258,40 @@ export async function runCopy(
         // Process async iterable with proper backpressure
         // We read rows one at a time and wait for each write to complete
         const iterator = (rowsOrStream as AsyncIterable<Record<string, unknown>>)[Symbol.asyncIterator]()
-        for (;;) {
-          if (streamError !== undefined) throw streamError
-          const { value: row, done } = await iterator.next()
-          if (done) break
-          if (row === undefined) continue
-          const line = encodeRows([row], columns, format, delimiter)[0]!
-          await write(`${line}\n`)
+        try {
+          for (;;) {
+            if (streamError !== undefined) throw streamError
+            const { value: row, done } = await iterator.next()
+            if (done) break
+            if (row === undefined) continue
+            const line = encodeRows([row], columns, format, delimiter)[0]!
+            await write(`${line}\n`)
+          }
+        } finally {
+          if (typeof iterator.return === 'function') {
+            try {
+              await iterator.return()
+            } catch {
+              // Do not mask the original COPY/iteration error.
+            }
+          }
         }
       }
       if (streamError !== undefined) throw streamError
       copyStream!.end()
       await waitForStreamEvent(copyStream!, 'finish', () => streamError)
+      completed = true
       return { data: { rowCount: copyStream!.rowCount }, error: null }
     } finally {
-      // If COPY failed, don't release the connection back to the pool
-      // as it may be in an inconsistent state
-      if (copyStream && streamError) {
+      // Destroy the pooled connection on any non-completed COPY path. A failed
+      // encode/validation after the stream starts can leave COPY FROM STDIN
+      // mid-flight, which would poison the next query on this connection.
+      if (!completed) {
+        try {
+          ;(copyStream as unknown as { destroy?: (err?: Error) => void } | undefined)?.destroy?.(
+            streamError ?? new Error('pg-fluent: connection destroyed after COPY failure')
+          )
+        } catch {}
         try { client.release(new Error('pg-fluent: connection destroyed after COPY failure')) } catch {}
       } else {
         client.release()

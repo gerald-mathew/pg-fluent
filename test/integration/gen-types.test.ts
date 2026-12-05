@@ -1,6 +1,7 @@
 import { mkdtemp, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import pg from 'pg'
 import { beforeAll, describe, expect, it } from 'vitest'
 import { generateTypes, runGenTypes } from '../../src/cli/gen-types.js'
 import { TEST_SCHEMA, TEST_URL, canConnect, resetFixture } from '../helpers/db.js'
@@ -8,11 +9,48 @@ import { TEST_SCHEMA, TEST_URL, canConnect, resetFixture } from '../helpers/db.j
 const available = await canConnect()
 const S = TEST_SCHEMA
 
+const extraFixtureSql = `
+DROP FUNCTION IF EXISTS pf_overloaded(int);
+DROP FUNCTION IF EXISTS pf_overloaded(text);
+DROP FUNCTION IF EXISTS pf_out_args(int, text);
+DROP TABLE IF EXISTS pf_partial, pf_partial_ref, pf_included, pf_included_ref CASCADE;
+
+CREATE FUNCTION pf_overloaded(value int) RETURNS int LANGUAGE sql IMMUTABLE AS $$ SELECT value + 1 $$;
+CREATE FUNCTION pf_overloaded(value text) RETURNS text LANGUAGE sql IMMUTABLE AS $$ SELECT value || '!' $$;
+CREATE FUNCTION pf_out_args(IN a int, OUT b int, IN c text) LANGUAGE sql AS $$ SELECT a + length(c) $$;
+
+CREATE TABLE pf_partial_ref (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
+CREATE TABLE pf_partial (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  ref_id bigint NOT NULL REFERENCES pf_partial_ref (id),
+  active boolean NOT NULL DEFAULT true
+);
+CREATE UNIQUE INDEX pf_partial_ref_active_key ON pf_partial (ref_id) WHERE active;
+
+CREATE TABLE pf_included_ref (id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY);
+CREATE TABLE pf_included (
+  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  ref_id bigint NOT NULL REFERENCES pf_included_ref (id),
+  extra text
+);
+CREATE UNIQUE INDEX pf_included_ref_key ON pf_included (ref_id) INCLUDE (extra);
+`
+
+async function resetExtraFixture(): Promise<void> {
+  const pool = new pg.Pool({ connectionString: TEST_URL, max: 1, options: `-c search_path=${S}` })
+  try {
+    await pool.query(extraFixtureSql)
+  } finally {
+    await pool.end()
+  }
+}
+
 describe.skipIf(!available)('gen-types', () => {
   let src: string
 
   beforeAll(async () => {
     await resetFixture()
+    await resetExtraFixture()
     src = await generateTypes({ connection: TEST_URL, schemas: [S], comments: false })
   })
 
@@ -76,6 +114,34 @@ describe.skipIf(!available)('gen-types', () => {
     expect(src).toContain(`Returns: (Database["${S}"]["Tables"]["pf_events"]["Row"])[]`)
     expect(src).toContain('Args: Record<PropertyKey, never>')
     expect(src).toContain('Returns: (number)[]')
+  })
+
+  it('renders overloaded functions as a union of complete signatures', () => {
+    expect(src).toContain('      // pf_overloaded is overloaded; each union member is a complete signature.')
+    expect(src).toContain('      pf_overloaded:')
+    expect(src).toContain('        | { Args: { value: number }; Returns: number }')
+    expect(src).toContain('        | { Args: { value: string }; Returns: string }')
+  })
+
+  it('keeps only callable args aligned when OUT parameters are present', () => {
+    expect(src).toContain('      pf_out_args: {')
+    expect(src).toContain('        Args: { a: number; c: string }')
+  })
+
+  it('does not treat a partial unique index as one-to-one', () => {
+    expect(src).toContain(
+      '            foreignKeyName: "pf_partial_ref_id_fkey"\n' +
+        '            columns: ["ref_id"]\n' +
+        '            isOneToOne: false'
+    )
+  })
+
+  it('matches unique indexes by key columns, ignoring INCLUDE columns', () => {
+    expect(src).toContain(
+      '            foreignKeyName: "pf_included_ref_id_fkey"\n' +
+        '            columns: ["ref_id"]\n' +
+        '            isOneToOne: true'
+    )
   })
 
   it('adds a header by default and omits it when comments are disabled', async () => {

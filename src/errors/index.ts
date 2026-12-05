@@ -46,18 +46,26 @@ const KIND_BY_CODE: Readonly<Record<string, ErrorKind>> = {
 /**
  * Serialize an error field without leaking credentials from nested raw
  * objects. Strings keep their existing redaction; objects/arrays are
- * recursively redacted before being stringified.
+ * recursively redacted before being stringified. Absent fields stay `null`
+ * (PostgREST uses null for missing details/hint).
  */
-function redactErrorField(value: unknown): string {
-  if (value === null || value === undefined) return ''
+function redactErrorField(value: unknown): string | null {
+  if (value === null || value === undefined) return null
   if (typeof value === 'string') return redactSecrets(value)
   const safe = redactObject(value)
+  if (safe === null || safe === undefined) return null
   if (typeof safe === 'string') return safe
   try {
     return redactSecrets(JSON.stringify(safe) ?? '')
   } catch {
-    return ''
+    return null
   }
+}
+
+function redactRequiredString(value: unknown): string {
+  if (typeof value === 'string') return redactSecrets(value)
+  if (value === null || value === undefined) return ''
+  return redactSecrets(String(value))
 }
 
 /**
@@ -69,8 +77,8 @@ export class PgFluentError extends Error {
   readonly code: PgFluentErrorCode
   readonly kind: ErrorKind
   readonly status: number
-  readonly details: string
-  readonly hint: string
+  readonly details: string | null
+  readonly hint: string | null
 
   constructor(
     code: PgFluentErrorCode,
@@ -87,9 +95,9 @@ export class PgFluentError extends Error {
     if (options.cause !== undefined) this.cause = redactObject(options.cause)
   }
 
-  toJSON(): { message: string; details: string; hint: string; code: string } {
+  toJSON(): PostgrestErrorShape {
     return {
-      message: redactErrorField(this.message),
+      message: redactRequiredString(this.message),
       details: redactErrorField(this.details),
       hint: redactErrorField(this.hint),
       code: this.code,
@@ -97,11 +105,11 @@ export class PgFluentError extends Error {
   }
 }
 
-/** The `{ data, error }` error shape, identical to upstream PostgrestError. */
+/** The `{ data, error }` error shape, PostgREST-compatible. */
 export interface PostgrestErrorShape {
   message: string
-  details: string
-  hint: string
+  details: string | null
+  hint: string | null
   code: string
 }
 
@@ -115,8 +123,8 @@ export class PostgrestRequestError extends Error implements ClassifiedError {
   readonly code: string
   readonly kind: ErrorKind
   readonly status: number
-  readonly details: string
-  readonly hint: string
+  readonly details: string | null
+  readonly hint: string | null
 
   constructor(code: string, message: string, parts: { details?: string | null; hint?: string | null } = {}) {
     super(message)
@@ -130,7 +138,7 @@ export class PostgrestRequestError extends Error implements ClassifiedError {
 
   toJSON(): PostgrestErrorShape {
     return {
-      message: redactErrorField(this.message),
+      message: redactRequiredString(this.message),
       details: redactErrorField(this.details),
       hint: redactErrorField(this.hint),
       code: this.code,
@@ -178,14 +186,15 @@ export interface PgDatabaseError {
  * status comes from the status map in `status-map.ts`.
  */
 /**
- * SQLSTATE codes that indicate a timeout.
- * Includes statement_timeout (57014), lock_timeout (57015), and config limits (53400).
+ * SQLSTATE codes that indicate a timeout: statement_timeout (57014) and
+ * lock_timeout (57015). Configuration limits (53400) are not timeouts and map
+ * to a regular database error / HTTP 500.
  */
-const TIMEOUT_SQLSTATES = new Set(['57014', '57015', '53400'])
+const TIMEOUT_SQLSTATES = new Set(['57014', '57015'])
 
 export function databaseError(err: PgDatabaseError): ClassifiedError {
   return {
-    message: redactErrorField(err.message),
+    message: redactRequiredString(err.message),
     details: redactErrorField(err.detail),
     hint: redactErrorField(err.hint),
     code: err.code ?? '',
@@ -196,7 +205,7 @@ export function databaseError(err: PgDatabaseError): ClassifiedError {
 
 export function fromPgFluentError(err: PgFluentError): ClassifiedError {
   return {
-    message: redactErrorField(err.message),
+    message: redactRequiredString(err.message),
     details: redactErrorField(err.details),
     hint: redactErrorField(err.hint),
     code: err.code,

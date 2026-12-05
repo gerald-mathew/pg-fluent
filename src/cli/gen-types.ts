@@ -1,6 +1,7 @@
 import { writeFile } from 'node:fs/promises'
 import { parseArgs } from 'node:util'
 import pg from 'pg'
+import { redactObject, redactSecrets } from '../errors/redact.js'
 
 interface PgTypeRow {
   oid: number
@@ -46,13 +47,22 @@ interface CompositeInfo {
   attributes: { name: string; typeOid: number }[]
 }
 
+interface FunctionArg {
+  name: string | undefined
+  typeOid: number
+}
+
+interface FunctionSignature {
+  args: FunctionArg[]
+  returnType: number
+  returnsSet: boolean
+}
+
 interface RawFunction {
   schema: string
   name: string
-  argNames: string[]
-  inArgTypes: number[]
-  returnType: number
-  returnsSet: boolean
+  /** One entry per overload, in catalog (creation) order. */
+  signatures: FunctionSignature[]
 }
 
 interface RelationshipInfo {
@@ -157,6 +167,62 @@ function renderRelationship(rel: RelationshipInfo): string[] {
     `            referencedColumns: ${renderStringArray(rel.referencedColumns)}`,
     '          },',
   ]
+}
+
+/**
+ * Build the callable argument list for a function.
+ *
+ * `proargtypes` only contains input arguments while `proargnames` covers every
+ * argument (including OUT/TABLE). When `proargmodes` is present we index into
+ * `proallargtypes`/`proargnames` by the full argument position and keep only
+ * arguments that can actually be passed by the caller (IN, INOUT, VARIADIC).
+ * Without modes every argument is an input, so the two catalogs line up.
+ */
+function normalizeStringArray(value: unknown): string[] | null {
+  if (Array.isArray(value)) return value as string[]
+  if (typeof value === 'string') {
+    const s = value.trim()
+    if (s.startsWith('{') && s.endsWith('}')) {
+      const inner = s.slice(1, -1)
+      return inner === '' ? [] : inner.split(',').map((x) => x.replace(/^"|"$/g, ''))
+    }
+  }
+  return null
+}
+
+function normalizeNumberArray(value: unknown): number[] | null {
+  if (Array.isArray(value)) return value as number[]
+  if (typeof value === 'string') {
+    const s = value.trim()
+    if (s.startsWith('{') && s.endsWith('}')) {
+      const inner = s.slice(1, -1)
+      return inner === '' ? [] : inner.split(',').map((x) => Number(x))
+    }
+  }
+  return null
+}
+
+function inputArgs(
+  names: unknown,
+  inArgTypes: unknown,
+  allArgTypes: unknown,
+  argModes: unknown
+): FunctionArg[] {
+  const nameArr = normalizeStringArray(names) ?? (Array.isArray(names) ? (names as string[]) : [])
+  const inArr = normalizeNumberArray(inArgTypes)
+  const allArr = normalizeNumberArray(allArgTypes)
+  const modeArr = normalizeStringArray(argModes)
+  if (modeArr && allArr && modeArr.length === allArr.length) {
+    const args: FunctionArg[] = []
+    for (let i = 0; i < modeArr.length; i++) {
+      const mode = modeArr[i]
+      if (mode === 'i' || mode === 'b' || mode === 'v') {
+        args.push({ name: nameArr[i] || undefined, typeOid: Number(allArr[i]) })
+      }
+    }
+    return args
+  }
+  return (inArr ?? []).map((oid, i) => ({ name: nameArr[i] || undefined, typeOid: Number(oid) }))
 }
 
 class Introspector {
@@ -304,7 +370,17 @@ class Introspector {
               ) OR EXISTS (
                 SELECT 1 FROM pg_index i
                 WHERE i.indrelid = c.conrelid AND i.indisunique
-                  AND i.indkey::int2[] @> c.conkey AND c.conkey @> i.indkey::int2[]
+                  AND i.indisvalid AND i.indpred IS NULL
+                  AND (
+                    SELECT array_agg(k.attnum ORDER BY k.ord)
+                    FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                    WHERE k.ord <= i.indnkeyatts
+                  ) @> c.conkey
+                  AND c.conkey @> (
+                    SELECT array_agg(k.attnum ORDER BY k.ord)
+                    FROM unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord)
+                    WHERE k.ord <= i.indnkeyatts
+                  )
               ) AS is_one_to_one
        FROM pg_constraint c
        JOIN pg_class src ON src.oid = c.conrelid
@@ -337,30 +413,35 @@ class Introspector {
       schema: string
       name: string
       arg_names: string[] | null
-      in_arg_types: number[]
+      in_arg_types: number[] | null
+      all_arg_types: number[] | null
+      arg_modes: string[] | null
       return_type: number
       returns_set: boolean
     }>(
       `SELECT n.nspname AS schema, p.proname AS name,
               p.proargnames::text[] AS arg_names,
               p.proargtypes::oid[] AS in_arg_types,
+              p.proallargtypes AS all_arg_types,
+              p.proargmodes::text[] AS arg_modes,
               p.prorettype AS return_type,
               p.proretset AS returns_set
        FROM pg_proc p
        JOIN pg_namespace n ON n.oid = p.pronamespace
        WHERE n.nspname = ANY($1) AND p.prokind = 'f'
-       ORDER BY n.nspname, p.proname`,
+       ORDER BY n.nspname, p.proname, p.oid`,
       [this.schemas]
     )
     const out = new Map<string, RawFunction>()
     for (const row of res.rows) {
       const key = `${row.schema}.${row.name}`
-      if (out.has(key)) continue
-      out.set(key, {
-        schema: row.schema,
-        name: row.name,
-        argNames: row.arg_names ?? [],
-        inArgTypes: (row.in_arg_types ?? []).map(Number),
+      let fn = out.get(key)
+      if (!fn) {
+        fn = { schema: row.schema, name: row.name, signatures: [] }
+        out.set(key, fn)
+      }
+      fn.signatures.push({
+        args: inputArgs(row.arg_names ?? [], row.in_arg_types, row.all_arg_types, row.arg_modes),
         returnType: Number(row.return_type),
         returnsSet: row.returns_set,
       })
@@ -485,19 +566,44 @@ function renderViews(out: string[], schema: string, input: RenderInput): void {
   out.push('    }')
 }
 
+function functionSignatureParts(
+  fn: RawFunction,
+  sig: FunctionSignature,
+  input: RenderInput
+): { argsText: string; returns: string } {
+  const argsText =
+    sig.args.length === 0
+      ? 'Record<PropertyKey, never>'
+      : `{ ${sig.args
+          .map(
+            (arg, i) =>
+              `${quoteKey(arg.name ?? `arg${i + 1}`)}: ${resolveType(arg.typeOid, fn.schema, input.ctx)}`
+          )
+          .join('; ')} }`
+  const ret = resolveType(sig.returnType, fn.schema, input.ctx)
+  return { argsText, returns: sig.returnsSet ? `(${ret})[]` : ret }
+}
+
 function renderFunctions(out: string[], schema: string, input: RenderInput): void {
   const keys = sortedKeys(input.functions).filter((k) => k.startsWith(`${schema}.`))
   out.push('    Functions: {')
   if (keys.length === 0) out.push('      [_ in never]: never')
   for (const key of keys) {
     const fn = input.functions.get(key)!
-    const args = fn.inArgTypes
-      .map((oid, i) => `${quoteKey(fn.argNames[i] ?? `arg${i + 1}`)}: ${resolveType(oid, fn.schema, input.ctx)}`)
-      .join('; ')
-    const ret = resolveType(fn.returnType, fn.schema, input.ctx)
-    const returns = fn.returnsSet ? `(${ret})[]` : ret
+    if (fn.signatures.length > 1) {
+      // postgrest-js resolves overloads from a union of complete signatures, so
+      // keep every Args/Returns pair together instead of merging them.
+      out.push(`      // ${fn.name} is overloaded; each union member is a complete signature.`)
+      out.push(`      ${quoteKey(fn.name)}:`)
+      for (const sig of fn.signatures) {
+        const { argsText, returns } = functionSignatureParts(fn, sig, input)
+        out.push(`        | { Args: ${argsText}; Returns: ${returns} }`)
+      }
+      continue
+    }
+    const { argsText, returns } = functionSignatureParts(fn, fn.signatures[0]!, input)
     out.push(`      ${quoteKey(fn.name)}: {`)
-    out.push(fn.inArgTypes.length === 0 ? '        Args: Record<PropertyKey, never>' : `        Args: { ${args} }`)
+    out.push(`        Args: ${argsText}`)
     out.push(`        Returns: ${returns}`)
     out.push('      }')
   }
@@ -591,6 +697,9 @@ export async function runGenTypes(argv: string[]): Promise<void> {
     }
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err)
-    throw new Error(message.replaceAll(connection, '***'), { cause: err })
+    // The cause is deliberately a redacted copy rather than the raw error so
+    // credentials cannot leak through its message/stack.
+    // eslint-disable-next-line preserve-caught-error
+    throw new Error(redactSecrets(message.replaceAll(connection, '***')), { cause: redactObject(err) })
   }
 }

@@ -21,6 +21,19 @@ describe('redactSecrets', () => {
     expect(out).not.toContain('s3cret')
   })
 
+  it('masks quoted JSON-style secret values', () => {
+    const json = '{"user":"bob","password":"hunter2"}'
+    const out = redactSecrets(json)
+    expect(out).not.toContain('hunter2')
+    expect(out).toContain('"password":"****"')
+
+    const spaced = 'password: "hunter2"'
+    expect(redactSecrets(spaced)).not.toContain('hunter2')
+
+    const single = "{'api_key': 'abc123'}"
+    expect(redactSecrets(single)).not.toContain('abc123')
+  })
+
   it('leaves ordinary messages untouched', () => {
     expect(redactSecrets('duplicate key value violates unique constraint')).toBe(
       'duplicate key value violates unique constraint'
@@ -33,8 +46,8 @@ describe('databaseError', () => {
     const err = databaseError({ code: '42P01' })
     expect(err).toEqual({
       message: '',
-      details: '',
-      hint: '',
+      details: null,
+      hint: null,
       code: '42P01',
       kind: 'database',
       status: 404,
@@ -65,11 +78,28 @@ describe('databaseError', () => {
     const err = new PgFluentError('PGFLUENT_INTERNAL', 'boom', {
       cause: { nested: { text: 'password=hunter2' } },
     })
-    expect(fromPgFluentError(err).details).toBe('')
+    expect(fromPgFluentError(err).details).toBeNull()
     expect(JSON.stringify(err)).not.toContain('hunter2')
     expect(redactObject({ nested: { text: 'password=hunter2' } })).toEqual({
       nested: { text: 'password=****' },
     })
+  })
+
+  it('handles circular structures without recursing forever', () => {
+    const circular: Record<string, unknown> = { password: 'hunter2' }
+    circular['self'] = circular
+    const out = redactObject(circular)
+    expect(out['password']).toBe('****')
+    expect(out['self']).toBe('[Circular]')
+
+    const array: unknown[] = []
+    array.push(array)
+    expect(redactObject(array)).toEqual(['[Circular]'])
+  })
+
+  it('treats configuration limit errors as database errors, not timeouts', () => {
+    const err = databaseError({ code: '53400', message: 'configuration limit exceeded' })
+    expect(err).toMatchObject({ kind: 'database', status: 500 })
   })
 })
 

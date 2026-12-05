@@ -232,6 +232,28 @@ function relationPathKey(relation: string[]): string {
   return relation.join('.')
 }
 
+/**
+ * Key for a relation referenced inside an embedded filter: the embed path
+ * (aliases) plus the relation path relative to the embed's table.
+ */
+function embedRelationKey(embedPath: string[], relation: string[]): string {
+  return JSON.stringify([embedPath, relation])
+}
+
+/** Find an embed in the select tree by its alias path. */
+function findEmbedByPath(items: SelectItem[], path: string[]): EmbedItem | undefined {
+  let current = items
+  let found: EmbedItem | undefined
+  for (const segment of path) {
+    found = current.find(
+      (item): item is EmbedItem => item.kind === 'embed' && item.alias === segment
+    )
+    if (!found) return undefined
+    current = found.columns
+  }
+  return found
+}
+
 /** Equality conditions joining `baseColumns` of one side to `otherColumns` of another. */
 function joinColumns(
   baseAlias: string,
@@ -336,6 +358,47 @@ export async function resolveFilterRelationships(
       req.filterRelationships.set(relation[0]!, chain[0]!)
     }
   }
+
+  // Relations referenced inside an embedded logical body are relative to the
+  // embedded table, not the base table: `posts.or=(comments.body.eq.x,...)`
+  // needs `posts -> comments`. Resolve them from the embed's table so the
+  // embed renderer can compile the nested condition to EXISTS.
+  const embeddedPending = new Map<
+    string,
+    { relation: string[]; table: { schema: string; name: string } }
+  >()
+  for (const e of req.embedded) {
+    if (e.kind !== 'or' && e.kind !== 'and') continue
+    // Only the select tree knows the embed's actual table (and alias), so skip
+    // params that do not target a resolved embed (e.g. mutation filters).
+    const embed = findEmbedByPath(req.select, e.path)
+    if (!embed?.relationship) continue
+    const table = embed.relationship.table
+    const parsed = parseFilters(new URLSearchParams([[e.key, e.value]]))
+    const collectEmbedded = (node: FilterNode): void => {
+      if (node.relation?.length) {
+        const key = embedRelationKey(e.path, node.relation)
+        if (!embeddedPending.has(key)) {
+          embeddedPending.set(key, {
+            relation: node.relation,
+            table,
+          })
+        }
+      }
+      if (node.kind === 'condition') return
+      for (const child of node.nodes) collectEmbedded(child)
+    }
+    for (const node of parsed.filters) collectEmbedded(node)
+  }
+  if (embeddedPending.size > 0) {
+    if (req.embedFilterRelationshipChains === undefined) {
+      req.embedFilterRelationshipChains = new Map()
+    }
+    for (const [key, { relation, table }] of embeddedPending) {
+      const chain = await resolveRelationshipChain(table, relation, cache, false)
+      req.embedFilterRelationshipChains.set(key, chain)
+    }
+  }
 }
 
 function embeddedFor(req: ParsedRequest, path: string[]): EmbeddedParam[] {
@@ -366,13 +429,29 @@ function modifierNumber(entries: EmbeddedParam[], kind: 'limit' | 'offset'): num
   return Number.isInteger(n) && n >= 0 ? n : undefined
 }
 
-function renderEmbedFilter(entries: EmbeddedParam[], alias: string, bag: ParamBag): string {
+function renderEmbedFilter(
+  entries: EmbeddedParam[],
+  alias: string,
+  bag: ParamBag,
+  ctx: BuildContext
+): string {
   const params = entries
     .filter((e) => e.kind === 'filter' || e.kind === 'or' || e.kind === 'and')
     .map((e) => [e.key, e.value] as [string, string])
   if (params.length === 0) return ''
   const parsed = parseFilters(new URLSearchParams(params))
-  return renderWhere(parsed.filters, bag, alias)
+  const embedPath = ctx.path
+  return renderWhere(parsed.filters, bag, alias, {
+    baseAlias: alias,
+    resolveRel: (relation) => {
+      const chain = ctx.req.embedFilterRelationshipChains?.get(
+        embedRelationKey(embedPath, [relation])
+      )
+      return chain?.[0]
+    },
+    resolveChain: (relation) =>
+      ctx.req.embedFilterRelationshipChains?.get(embedRelationKey(embedPath, relation)),
+  })
 }
 
 function buildEmbedSource(
@@ -404,7 +483,7 @@ function buildEmbedSource(
     fromExpr = `${quoteQualified(rel.table.schema, rel.table.name)} AS ${alias}`
     conditions.push(...joinColumns(parentAlias, rel.baseColumns, alias, rel.relationColumns))
   }
-  const filter = renderEmbedFilter(embeddedFor(ctx.req, ctx.path), alias, ctx.bag)
+  const filter = renderEmbedFilter(embeddedFor(ctx.req, ctx.path), alias, ctx.bag, ctx)
   if (filter !== '' && filter !== 'TRUE') conditions.push(filter)
   return { fromExpr, condition: conditions.join(' AND ') }
 }
@@ -533,8 +612,12 @@ export function buildLevelProjection(
         break
       case 'aggregate': {
         const key = quoteIdent(itemOutputKey(item)!)
-        if (!item.arg || 'star' in item.arg) parts.push(`${item.fn}(*) AS ${key}`)
-        else {
+        if (!item.arg || 'star' in item.arg) {
+          if (item.fn !== 'count') {
+            throw new PgFluentError('PGFLUENT_INVALID_QUERY', `Aggregate ${item.fn}(*) requires a column`)
+          }
+          parts.push(`count(*) AS ${key}`)
+        } else {
           const col = formatSelectExpr(parentAlias, item.arg.base, item.arg.steps, undefined, ctx.bag)
           parts.push(`${item.fn}(${col}) AS ${key}`)
         }

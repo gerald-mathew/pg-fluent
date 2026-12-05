@@ -133,6 +133,14 @@ function volatilityOf(code: string): FunctionInfo['volatility'] {
   return 'volatile'
 }
 
+/** True when a catalog lookup failed because the relation vanished (racey DDL). */
+function isMissingRelationError(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code
+  if (code === '42P01' || code === '3F000' || code === '42704') return true
+  const message = String((err as { message?: unknown } | null)?.message ?? '').toLowerCase()
+  return message.includes('undefined_table') || /relation .* does not exist/.test(message)
+}
+
 /** Lazily-loaded, cached catalog lookups for the exposed schemas. */
 export class SchemaCache {
   private readonly tables = new Map<string, CacheEntry<TableInfo | undefined>>()
@@ -264,7 +272,12 @@ export class SchemaCache {
     if (columnsResult.rows.length === 0) return undefined
     // Only resolve the regclass once the table is known to exist; otherwise a
     // transient/race condition would surface as a raw cast error.
-    const pkResult = await this.executor.query(PRIMARY_KEY_SQL, [schema, table])
+    const pkResult = await this.executor.query(PRIMARY_KEY_SQL, [schema, table]).catch((err) => {
+      // The table can be dropped between the column and primary-key queries.
+      if (isMissingRelationError(err)) return undefined
+      throw err
+    })
+    if (pkResult === undefined) return undefined
     const columns: ColumnInfo[] = columnsResult.rows.map((row) => ({
       name: String(row['name']),
       hasDefault: Boolean(row['has_default']),
@@ -286,11 +299,39 @@ export class SchemaCache {
       Omit<FunctionInfo, 'args'> & { args: Array<{ name?: string; oid: number; mode: FunctionArgInfo['mode'] }>; nDefaults: number }
     > = []
 
+    const asStringArray = (value: unknown): string[] | null => {
+      if (Array.isArray(value)) return value as string[]
+      if (typeof value === 'string') {
+        const s = value.trim()
+        if (s.startsWith('{') && s.endsWith('}')) {
+          const inner = s.slice(1, -1)
+          if (inner === '') return []
+          return inner.split(',').map((x) => x.replace(/^"|"$/g, ''))
+        }
+      }
+      return null
+    }
+    const asNumberArray = (value: unknown): number[] | null => {
+      if (Array.isArray(value)) return value as number[]
+      if (typeof value === 'string') {
+        const s = value.trim()
+        if (s.startsWith('{') && s.endsWith('}')) {
+          const inner = s.slice(1, -1)
+          if (inner === '') return []
+          return inner.split(',').map((x) => Number(x))
+        }
+      }
+      return null
+    }
+    const asNameArray = (value: unknown): (string | null)[] | null => {
+      if (Array.isArray(value)) return value as (string | null)[]
+      return asStringArray(value)
+    }
     for (const row of result.rows) {
-      const names = (row['arg_names'] as (string | null)[] | null) ?? []
-      const modes = row['arg_modes'] as string[] | null
-      const allTypes = row['all_arg_types'] as number[] | null
-      const inTypes = (row['in_arg_types'] as number[] | null) ?? []
+      const names = asNameArray(row['arg_names']) ?? []
+      const modes = asStringArray(row['arg_modes'])
+      const allTypes = asNumberArray(row['all_arg_types'])
+      const inTypes = asNumberArray(row['in_arg_types']) ?? []
       const nDefaults = Number(row['n_defaults'] ?? 0)
       const args: Array<{ name?: string; oid: number; mode: FunctionArgInfo['mode'] }> = []
       if (modes && allTypes) {

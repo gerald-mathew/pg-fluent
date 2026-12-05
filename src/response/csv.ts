@@ -1,8 +1,14 @@
 export type CsvValue = unknown
 
+function neutralizeFormula(value: string): string {
+  // Prevent spreadsheet formula execution when CSV is opened in Excel/Sheets.
+  return /^[=+\-@\t\r]/.test(value) ? `'${value}` : value
+}
+
 function escapeField(value: string): string {
-  if (/[",\r\n]/.test(value)) return `"${value.replace(/"/g, '""')}"`
-  return value
+  const safe = neutralizeFormula(value)
+  if (/[",\r\n]/.test(safe)) return `"${safe.replace(/"/g, '""')}"`
+  return safe
 }
 
 export function toCsvField(value: CsvValue): string {

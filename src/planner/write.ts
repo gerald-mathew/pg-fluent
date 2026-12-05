@@ -70,6 +70,19 @@ function validateColumns(keys: string[], tableInfo: TableInfo | undefined): stri
   return keys
 }
 
+function rejectGeneratedColumns(keys: string[], tableInfo: TableInfo | undefined): void {
+  if (!tableInfo) return
+  const columnByName = new Map(tableInfo.columns.map((c) => [c.name, c]))
+  for (const key of keys) {
+    if (columnByName.get(key)?.generated) {
+      throw pgrstError(
+        'PGRST204',
+        `Column '${key}' of '${tableInfo.name}' is a generated column and cannot be written`
+      )
+    }
+  }
+}
+
 function embeddedFilterNodes(req: ParsedRequest): FilterNode[] {
   const nodes: FilterNode[] = []
   for (const e of req.embedded) {
@@ -134,7 +147,7 @@ async function planMutation(
       respond(result) {
         const headers: Record<string, string> = {}
         let count: number | undefined
-        if (req.count && req.method === 'POST') {
+        if (req.count) {
           count = result.rowCount ?? undefined
           if (count !== undefined) headers['Content-Range'] = `*/${count}`
         }
@@ -242,15 +255,8 @@ function planInsertWithExpressions(
       if (upsert) throw pgrstError('PGRST100', 'Cannot upsert without columns')
       return `INSERT INTO ${table} AS ${SRC} DEFAULT VALUES\nRETURNING ${SRC}.*`
     }
+    rejectGeneratedColumns(keys, tableInfo)
     const columnByName = new Map(tableInfo.columns.map((c) => [c.name, c]))
-    for (const key of keys) {
-      if (columnByName.get(key)?.generated) {
-        throw pgrstError(
-          'PGRST204',
-          `Column '${key}' of '${tableInfo.name}' is generated and cannot be inserted`
-        )
-      }
-    }
     const presentEverywhere = keys.map((key) =>
       rows.every((row) => Object.prototype.hasOwnProperty.call(row, key))
     )
@@ -324,6 +330,7 @@ function planInsert(req: ParsedRequest, options: WriteOptions): Promise<WritePla
 
   return planMutation(req, options, (bag, table, tableInfo) => {
     const keys = validateColumns(rawKeys, tableInfo)
+    rejectGeneratedColumns(keys, tableInfo)
     if (keys.length === 0) {
       return `INSERT INTO ${table} AS ${SRC} DEFAULT VALUES\nRETURNING ${SRC}.*`
     }
@@ -352,6 +359,7 @@ function planUpdate(req: ParsedRequest, options: WriteOptions): Promise<WritePla
 
   return planMutation(req, options, (bag, table, tableInfo) => {
     const keys = validateColumns(rawKeys, tableInfo)
+    rejectGeneratedColumns(keys, tableInfo)
     if (keys.length === 0) throw pgrstError('PGRST100', 'Update body has no columns')
     const param = bag.add(json)
     const assignments = keys.map((k) => `${quoteIdent(k)} = "pgfl_new".${quoteIdent(k)}`).join(', ')
