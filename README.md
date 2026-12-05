@@ -1,4 +1,4 @@
-# pg-fluent
+<h1 align="center"><img src="assets/logo.svg" alt="" width="38" height="38"> pg-fluent</h1>
 
 <p align="center">
   <a href="https://www.npmjs.com/package/pg-fluent"><img alt="npm version" height="28" src="https://img.shields.io/npm/v/pg-fluent?style=for-the-badge&logo=npm&logoColor=white&color=0A6F79"></a>

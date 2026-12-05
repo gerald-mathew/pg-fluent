@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="200" height="200" viewBox="0 0 200 200">
+  <g transform="translate(7 7) scale(.93)">
+    <defs>
+      <mask id="pgf-a" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="200">
+        <rect width="200" height="200" fill="#fff"/>
+        <path d="M118 53 L82 89" stroke="#000" stroke-width="32" fill="none"/>
+      </mask>
+      <mask id="pgf-b" maskUnits="userSpaceOnUse" x="0" y="0" width="200" height="200">
+        <rect width="200" height="200" fill="#fff"/>
+        <path d="M118 147 L82 111" stroke="#000" stroke-width="32" fill="none"/>
+      </mask>
+    </defs>
+    <g mask="url(#pgf-a)">
+      <path d="M70 42 L128 100 L70 158 L12 100 Z" fill="none" stroke="#0b2a4a" stroke-opacity="1" stroke-width="20" stroke-linejoin="miter"/>
+    </g>
+    <g mask="url(#pgf-b)">
+      <path d="M130 42 L188 100 L130 158 L72 100 Z" fill="none" stroke="#35bdd3" stroke-opacity="1" stroke-width="20" stroke-linejoin="miter"/>
+    </g>
+  </g>
+</svg>
