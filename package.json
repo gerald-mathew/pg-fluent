@@ -1,6 +1,6 @@
 {
   "name": "pg-fluent",
-  "version": "0.4.1",
+  "version": "0.4.2",
   "description": "Supabase-style fluent query API (postgrest-js) executed directly against PostgreSQL over the wire protocol.",
   "license": "MIT",
   "author": "Mathew Gerald <mathewgerald.14@gmail.com>",
@@ -56,7 +56,7 @@
     "prepublishOnly": "npm run build && npm run check:package"
   },
   "dependencies": {
-    "@supabase/postgrest-js": "^2.119.2",
+    "@supabase/postgrest-js": "2.120.0",
     "pg": "^8.23.1",
     "pg-cursor": "^2.22.1"
   },
@@ -90,8 +90,9 @@
   },
   "overrides": {
     "@typescript/native": "npm:typescript@7.0.2",
+    "cross-spawn": "^7.1.1",
     "esbuild": "^0.28.2",
-    "minimatch": "^11.0.5"
+    "minimatch": "^11.0.10"
   },
   "keywords": [
     "postgres",

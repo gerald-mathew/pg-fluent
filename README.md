@@ -8,7 +8,7 @@
 </p>
 <p align="center">
   <img alt="Node.js 22+" height="28" src="https://img.shields.io/badge/Node.js-22%2B-339933?style=for-the-badge&logo=nodedotjs&logoColor=white">
-  <img alt="PostgreSQL 15-18" height="28" src="https://img.shields.io/badge/PostgreSQL-15--18-4169E1?style=for-the-badge&logo=postgresql&logoColor=white">
+  <img alt="PostgreSQL 15-19" height="28" src="https://img.shields.io/badge/PostgreSQL-15--19-4169E1?style=for-the-badge&logo=postgresql&logoColor=white">
   <img alt="TypeScript" height="28" src="https://img.shields.io/badge/TypeScript-3178C6?style=for-the-badge&logo=typescript&logoColor=white">
   <a href="https://node-postgres.com/"><img alt="Driver: node-postgres" height="28" src="https://img.shields.io/badge/driver-node--postgres-0A6F79?style=for-the-badge&logo=postgresql&logoColor=white"></a>
 </p>
@@ -69,7 +69,7 @@ re-serialization.
 ## Requirements
 
 - **Node.js 22+** (LTS).
-- **PostgreSQL 15–18** (19 once generally available).
+- **PostgreSQL 15–19**.
 
 ## Install
 
@@ -430,7 +430,7 @@ What differs from Supabase/PostgREST:
 
 | pg-fluent | Node | PostgreSQL | `@supabase/postgrest-js` |
 |---|---|---|---|
-| 0.3.x | 22, 24 (26 at LTS) | 15, 16, 17, 18 (19 at GA) | pinned exact (see `docs/UPSTREAM.md`) |
+| 0.4.x | 22, 24 (26 at LTS) | 15, 16, 17, 18, 19 | pinned exact (see `docs/UPSTREAM.md`) |
 
 The pinned `postgrest-js` version is recorded in `docs/UPSTREAM.md`, with the date and reason for
 every bump.

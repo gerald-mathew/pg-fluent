@@ -2,6 +2,28 @@
 
 Notable changes to pg-fluent. Releases before 0.2.0 predate this file.
 
+## 0.4.2 - 2026-12-05
+
+### Added
+
+- PostgreSQL 19 support, including integration coverage in CI.
+
+### Changed
+
+- Bumped `@supabase/postgrest-js` to `2.120.0` and refreshed transitive
+  dependencies.
+
+### Fixed
+
+- Resolved `npm audit` findings for `cross-spawn` and `minimatch` via updated
+  overrides.
+
+## 0.4.1 - 2026-11-30
+
+### Changed
+
+- Version-only release; no functional changes.
+
 ## 0.4.0 - 2026-11-29
 
 ### Added
