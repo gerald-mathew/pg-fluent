@@ -95,7 +95,7 @@
     "@typescript/native": "npm:typescript@7.0.2",
     "cross-spawn": "^7.1.1",
     "esbuild": "^0.28.2",
-    "minimatch": "^11.0.10"
+    "minimatch": "^11.0.31"
   },
   "keywords": [
     "postgres",
